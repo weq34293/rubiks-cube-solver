@@ -1408,7 +1408,7 @@ function unrotateMoves(moves, rot) {
 // ------------------------------------------------------------------ driver
 
 const QUICK_CAP = 300000;
-const TOTAL_BUDGET = 120000000;
+const TOTAL_BUDGET = 80000000;
 
 function solveSet(cubes) {
   const states = cubes.map((cubie) => {
