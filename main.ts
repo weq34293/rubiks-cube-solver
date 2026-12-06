@@ -467,7 +467,7 @@ function initTables() {
 // keyed by (corner, edge, slicePerm, parity), storing its exact distance and the next move
 // toward solved. A state absent from the table is more than MITM_R moves away, which also
 // strengthens the heuristic everywhere else.
-const MITM_R = 7;
+const MITM_R = 6;
 const MITM_CAP = 1 << 23;
 const mitmKeys = new Float64Array(MITM_CAP);
 const mitmVals = new Uint8Array(MITM_CAP);
@@ -787,7 +787,7 @@ function unrotateMoves(moves, k) {
 // ------------------------------------------------------------------ driver
 
 const QUICK_CAP = 3000000;
-const TOTAL_BUDGET = 38000000;
+const TOTAL_BUDGET = 34000000;
 const VIEW_SHARES = [45, 45, 5, 5]; // forward, inverse, rot1, rot1-inverse
 
 function solveSet(cubes) {
