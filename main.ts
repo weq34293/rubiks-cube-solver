@@ -221,63 +221,6 @@ function setSliceSorted(c, v) {
   for (let k = 0; k < 4; k++) c.ep[pos[k]] = seq[k] + 8;
   for (let i = 0; i < 12; i++) if (c.ep[i] < 0) c.ep[i] = u++;
 }
-// UD-edge order: rank of the eight UD edges in position order. At a G1 state this is exactly
-// the phase-2 UD-edge permutation. The order alone is not closed under moves (it depends on
-// where the UD edges sit), so transitions compose a packed permutation selected by the slice
-// coordinate, which is the colex rank of the UD-edge positions.
-const udSeq = new Int8Array(8);
-function getUdOrder(c) {
-  let k = 0;
-  for (let i = 0; i < 12; i++) if (c.ep[i] < 8) udSeq[k++] = c.ep[i];
-  return permRank(udSeq);
-}
-let perm8Packed, orderPacked;
-function buildOrder8Tables() {
-  perm8Packed = new Uint32Array(N_SLICE * 18);
-  orderPacked = new Uint32Array(N_PERM);
-  for (let v = 0; v < N_PERM; v++) {
-    const p = permUnrank(v, 8, 0);
-    let packed = 0;
-    for (let j = 0; j < 8; j++) packed |= p[j] << (4 * j);
-    orderPacked[v] = packed;
-  }
-  const ep = new Int8Array(12);
-  const tep = new Int8Array(12);
-  const pos = new Int8Array(8);
-  for (let s = 0; s < N_SLICE; s++) {
-    let comb = s;
-    for (let k = 7; k >= 0; k--) {
-      let p = k;
-      while (CNK[p + 1][k + 1] <= comb) p++;
-      pos[k] = p; comb -= CNK[p][k + 1];
-    }
-    for (let i = 0; i < 12; i++) ep[i] = -1;
-    for (let k = 0; k < 8; k++) ep[pos[k]] = k;
-    let u = 8;
-    for (let i = 0; i < 12; i++) if (ep[i] < 0) ep[i] = u++;
-    for (let m = 0; m < 18; m++) {
-      const mv = MOVE_CUBIE[m];
-      for (let to = 0; to < 12; to++) tep[to] = ep[mv.ep[to]];
-      let packed = 0, j = 0;
-      for (let i = 0; i < 12; i++) if (tep[i] < 8) { packed |= tep[i] << (4 * j); j++; }
-      perm8Packed[s * 18 + m] = packed;
-    }
-  }
-}
-const FACT8 = [5040, 720, 120, 24, 6, 2, 1, 1];
-function composeOrder8(order, permPacked) {
-  const packed = orderPacked[order];
-  let rank = 0;
-  let seen = 0;
-  for (let j = 0; j < 8; j++) {
-    const idx = (permPacked >>> (4 * j)) & 15;
-    const nib = (packed >>> (4 * idx)) & 15;
-    // Lehmer digit: count of values below nib not seen yet.
-    rank += (nib - POPCNT[seen & ((1 << nib) - 1)]) * FACT8[j];
-    seen |= 1 << nib;
-  }
-  return rank;
-}
 const POPCNT = new Uint8Array(256);
 for (let i = 1; i < 256; i++) POPCNT[i] = POPCNT[i >> 1] + (i & 1);
 
@@ -617,24 +560,49 @@ function buildSymTables() {
   }
   cornerSym = new Int32Array(8 * N_PERM);
   twistSym = new Int32Array(8 * N_TWIST);
+  const solved = cubieToFacelets(solvedCubie());
+  const cpAll = new Int8Array(N_PERM * 8);
+  for (let c = 0; c < N_PERM; c++) {
+    const p = permUnrank(c, 8, 0);
+    for (let i = 0; i < 8; i++) cpAll[c * 8 + i] = p[i];
+  }
+  const cp2 = new Int8Array(8);
   mats.forEach((M, si) => {
     const rot = buildRotation(M);
-    for (let c = 0; c < N_PERM; c++) {
-      const cub = solvedCubie();
-      cub.cp = permUnrank(c, 8, 0);
-      cornerSym[si * N_PERM + c] = getCornerPerm(rotateCubie(cub, rot));
+    // The rotation as a cubie: rotate the solved cube physically (no colour rename), then
+    // read off which corner sits at each position and where its UD sticker points.
+    const scp = new Int8Array(8), invScp = new Int8Array(8);
+    for (let j = 0; j < 8; j++) {
+      let ori = 0;
+      while (ori < 3 && solved[rot.perm[CORNER_FACELET[j][ori]]] !== 'U' && solved[rot.perm[CORNER_FACELET[j][ori]]] !== 'D') ori++;
+      const col0 = solved[rot.perm[CORNER_FACELET[j][ori]]];
+      const col1 = solved[rot.perm[CORNER_FACELET[j][(ori + 1) % 3]]];
+      const col2 = solved[rot.perm[CORNER_FACELET[j][(ori + 2) % 3]]];
+      scp[j] = CORNER_COLOR.findIndex((cc) => cc[0] === col0 && cc[1] === col1 && cc[2] === col2);
+      invScp[scp[j]] = j;
     }
+    // Conjugation by the rotation (as rotateCubie applies it) permutes corner positions
+    // by scp and, for these UD-axis rotations, carries corner orientations along unchanged
+    // (the UD sticker of a corner stays on a UD face, so its orientation slot is preserved).
+    for (let c = 0; c < N_PERM; c++) {
+      for (let to = 0; to < 8; to++) cp2[to] = invScp[cpAll[c * 8 + scp[to]]];
+      cornerSym[si * N_PERM + c] = permRank(cp2);
+    }
+    const co = new Int8Array(8);
     for (let t = 0; t < N_TWIST; t++) {
-      const cub = solvedCubie();
-      setTwist(cub, t);
-      twistSym[si * N_TWIST + t] = getTwist(rotateCubie(cub, rot));
+      let v = t, sum = 0;
+      for (let i = 6; i >= 0; i--) { co[i] = v % 3; sum += co[i]; v = (v / 3) | 0; }
+      co[7] = (3 - (sum % 3)) % 3;
+      let tw = 0;
+      for (let i = 0; i < 7; i++) tw = tw * 3 + co[scp[i]];
+      twistSym[si * N_TWIST + t] = tw;
     }
   });
 }
 // Canonical representative: lexicographic minimum of (corner, twist) over the orbit. The
 // corner minimum dominates, so per corner only the symmetries attaining it (usually one)
 // need their twist image compared.
-let canonC, canonSigMask;
+let canonC, canonSigMask, canonBlk, canonNBlk, canonSi;
 function buildCanonTables() {
   canonC = new Int32Array(N_PERM);
   canonSigMask = new Uint8Array(N_PERM);
@@ -649,6 +617,23 @@ function buildCanonTables() {
     canonC[c] = best;
     canonSigMask[c] = mask;
   }
+  // Distance storage is blocked by canonical corner: only canonical corners (about one in
+  // eight) own a 2187-byte block, so the table stays cache-resident instead of spanning
+  // the full 88 MB (corner, twist) space.
+  canonSi = new Int8Array(N_PERM);
+  for (let c = 0; c < N_PERM; c++) {
+    const mask = canonSigMask[c];
+    canonSi[c] = (mask & (mask - 1)) === 0 ? 31 - Math.clz32(mask) : -1;
+  }
+  canonBlk = new Int32Array(N_PERM);
+  const blkOf = new Int32Array(N_PERM).fill(-1);
+  let nBlk = 0;
+  for (let c = 0; c < N_PERM; c++) {
+    const cc = canonC[c];
+    if (blkOf[cc] < 0) blkOf[cc] = nBlk++;
+    canonBlk[c] = blkOf[cc] * N_TWIST;
+  }
+  canonNBlk = nBlk;
 }
 function canonCT(c, t) {
   let mask = canonSigMask[c];
@@ -659,35 +644,49 @@ function canonCT(c, t) {
     if (v < tv) tv = v;
     mask &= mask - 1;
   }
-  return canonC[c] * N_TWIST + tv;
+  return canonBlk[c] + tv;
 }
 function buildCtD(cornerDist2) {
   buildSymTables();
   buildCanonTables();
-  const size = N_PERM * N_TWIST;
-  const dist = new Uint8Array(size).fill(255);
+  const dist = new Uint8Array((canonNBlk * N_TWIST + 1) >> 1).fill(255);
   const WORDS_PER_C = 69;
   const words = N_PERM * WORDS_PER_C;
-  const visited = new Uint32Array(words);
   let cur = new Uint32Array(words), next = new Uint32Array(words);
   const srcByCost = [];
   for (let c = 0; c < N_PERM; c++) {
     const p = cornerDist2[c * 2] !== 255 ? 0 : 1;
     const cost = cornerDist2[c * 2 + p];
-    (srcByCost[cost] ??= []).push(canonCT(c, 0));
+    const s0 = canonCT(c, 0);
+    (srcByCost[cost] ??= []).push({ cc: canonC[c], tv: s0 - canonBlk[c], s: s0 });
   }
   const tlist = new Int32Array(N_TWIST);
-  const tm = twistMove, cm = cornerMove18, vis = visited, dst = dist, tsym = twistSym;
+  const tmT = new Int32Array(18 * N_TWIST);
+  for (let t = 0; t < N_TWIST; t++) for (let m = 0; m < 18; m++) tmT[m * N_TWIST + t] = twistMove[t * 18 + m];
+  const cm = cornerMove18, dst = dist, tsym = twistSym;
+  const cC = canonC, cBlk = canonBlk, cSi = canonSi, cMask = canonSigMask;
+  let curList = new Int32Array(N_PERM), nextList = new Int32Array(N_PERM);
+  let curN = 0;
+  let actC = new Uint8Array(N_PERM), actN = new Uint8Array(N_PERM);
   for (let d = 0; d < 64; d++) {
+    const d1 = d + 1;
     const srcs = srcByCost[d];
     if (srcs) for (const s of srcs) {
-      const c = (s / N_TWIST) | 0, t = s % N_TWIST;
+      const c = s.cc, t = s.tv;
       const w = c * WORDS_PER_C + (t >> 5), b = 1 << (t & 31);
-      if (!(vis[w] & b)) { vis[w] |= b; dst[s] = d; cur[w] |= b; }
+      const bi = s.s >> 1;
+      const byte = dst[bi];
+      if (((s.s & 1) ? byte >> 4 : byte & 15) === 15) {
+        dst[bi] = (s.s & 1) ? (byte & 15) | (d << 4) : (byte & 240) | d;
+        cur[w] |= b;
+        if (!actC[c]) { actC[c] = 1; curList[curN++] = c; }
+      }
     }
     let any = false;
+    let nextN = 0;
     const nxt = next, curL = cur;
-    for (let c = 0; c < N_PERM; c++) {
+    for (let li = 0; li < curN; li++) {
+      const c = curList[li];
       const base = c * WORDS_PER_C;
       let tn = 0;
       for (let w = 0; w < WORDS_PER_C; w++) {
@@ -698,32 +697,78 @@ function buildCtD(cornerDist2) {
           word ^= bit;
         }
       }
-      if (tn === 0) continue;
       const cBase = c * 18;
       for (let m = 0; m < 18; m++) {
         const nc = cm[cBase + m];
-        const cc = canonC[nc];
-        const mask0 = canonSigMask[nc];
+        const cc = cC[nc];
         const nwBase = cc * WORDS_PER_C;
-        const sBase = cc * N_TWIST;
-        for (let i = 0; i < tn; i++) {
-          const nt = tm[tlist[i] * 18 + m];
-          let mask = mask0;
-          let tv = 2187;
-          while (mask !== 0) {
-            const si = 31 - Math.clz32(mask & -mask);
-            const v = tsym[si * N_TWIST + nt];
-            if (v < tv) tv = v;
-            mask &= mask - 1;
+        const sBase = cBlk[nc];
+        const tmBase = m * N_TWIST;
+        const si0 = cSi[nc];
+        if (si0 >= 0) {
+          const tsBase = si0 * N_TWIST;
+          for (let i = 0; i < tn; i++) {
+            const tv = tsym[tsBase + tmT[tmBase + tlist[i]]];
+            const nw = nwBase + (tv >> 5), nb = 1 << (tv & 31);
+            const idx = sBase + tv;
+            const bi = idx >> 1;
+            const byte = dst[bi];
+            if (((idx & 1) ? byte >> 4 : byte & 15) === 15) {
+              dst[bi] = (idx & 1) ? (byte & 15) | (d1 << 4) : (byte & 240) | d1;
+              nxt[nw] |= nb; any = true;
+              if (!actN[cc]) { actN[cc] = 1; nextList[nextN++] = cc; }
+            }
           }
-          const nw = nwBase + (tv >> 5), nb = 1 << (tv & 31);
-          if (!(vis[nw] & nb)) { vis[nw] |= nb; dst[sBase + tv] = d + 1; nxt[nw] |= nb; any = true; }
+        } else {
+          const mask0 = cMask[nc];
+          for (let i = 0; i < tn; i++) {
+            const nt = tmT[tmBase + tlist[i]];
+            let mask = mask0;
+            let tv = 2187;
+            while (mask !== 0) {
+              const si = 31 - Math.clz32(mask & -mask);
+              const v = tsym[si * N_TWIST + nt];
+              if (v < tv) tv = v;
+              mask &= mask - 1;
+            }
+            const nw = nwBase + (tv >> 5), nb = 1 << (tv & 31);
+            const idx = sBase + tv;
+            const bi = idx >> 1;
+            const byte = dst[bi];
+            if (((idx & 1) ? byte >> 4 : byte & 15) === 15) {
+              dst[bi] = (idx & 1) ? (byte & 15) | (d1 << 4) : (byte & 240) | d1;
+              nxt[nw] |= nb; any = true;
+              if (!actN[cc]) { actN[cc] = 1; nextList[nextN++] = cc; }
+            }
+          }
         }
       }
     }
     const tmp = cur; cur = next; next = tmp;
     next.fill(0);
+    const tl = curList; curList = nextList; nextList = tl;
+    curN = nextN;
+    const ta = actC; actC = actN; actN = ta;
+    actN.fill(0);
+    if (d === 9) break;
     if (!any && d >= srcByCost.length) break;
+  }
+  // Expansions stop at level 9: every state still unreached is at distance at least 11
+  // (the projection diameter is 11), so filling 11 is exact there and admissible in
+  // general. Sources whose cost exceeds 9 are injected directly at their exact cost.
+  for (let d = 10; d < srcByCost.length; d++) {
+    const srcs = srcByCost[d];
+    if (srcs) for (const s of srcs) {
+      const bi = s.s >> 1;
+      const byte = dst[bi];
+      if (((s.s & 1) ? byte >> 4 : byte & 15) === 15) dst[bi] = (s.s & 1) ? (byte & 15) | (d << 4) : (byte & 240) | d;
+    }
+  }
+  for (let i = 0; i < dst.length; i++) {
+    const b = dst[i];
+    if (b === 255) dst[i] = 0xbb;
+    else if ((b & 15) === 15) dst[i] = (b & 240) | 11;
+    else if ((b >> 4) === 15) dst[i] = (b & 15) | (11 << 4);
   }
   return dist;
 }
@@ -731,10 +776,10 @@ function buildCtD(cornerDist2) {
 // levels and stored two-level: pairStart[twist * 2048 + flip] indexes (slice, dist) lists.
 // A state absent from the table has exact distance at least 8, which sharpens the pairwise
 // bound wherever it underestimates.
-let t7PairStart, t7Slice, t7Dist;
-function radixSort32(a) {
+let t7PairStart, t7Packed;
+function radixSort32(a, tmpBuf) {
   const n = a.length;
-  const tmp = new Uint32Array(n);
+  const tmp = tmpBuf.subarray(0, n);
   const cnt = new Uint32Array(65536);
   for (let i = 0; i < n; i++) cnt[a[i] & 65535]++;
   let sum = 0;
@@ -750,8 +795,11 @@ function buildT7() {
   let visited = new Uint32Array([0]);
   let visitedDist = new Uint8Array([0]);
   let frontier = visited;
+  let nbBuf = new Uint32Array(1024), freshBuf = new Uint32Array(1024), sortTmp = new Uint32Array(1024);
   for (let d = 1; d <= 7; d++) {
-    const nb = new Uint32Array(frontier.length * 18);
+    const need = frontier.length * 18;
+    if (nbBuf.length < need) { nbBuf = new Uint32Array(need); freshBuf = new Uint32Array(need); sortTmp = new Uint32Array(need); }
+    const nb = nbBuf.subarray(0, need);
     let idx = 0;
     for (let i = 0; i < frontier.length; i++) {
       const key = frontier[i];
@@ -759,9 +807,8 @@ function buildT7() {
       const tB = twist * 18, fB = flip * 18, sB = slice * 18;
       for (let m = 0; m < 18; m++) nb[idx++] = (twistMove[tB + m] << 20) | (flipMove[fB + m] << 9) | sliceMove[sB + m];
     }
-    radixSort32(nb);
+    radixSort32(nb, sortTmp);
     // Dedupe against visited (both sorted) with a two-pointer merge.
-    const freshBuf = new Uint32Array(nb.length);
     let freshLen = 0;
     let vi = 0;
     let prev = -1;
@@ -791,20 +838,16 @@ function buildT7() {
   t7PairStart = new Int32Array(N_TWIST * N_FLIP + 1);
   for (let i = 0; i < total; i++) t7PairStart[(visited[i] >>> 9) + 1]++;
   for (let i = 0; i < N_TWIST * N_FLIP; i++) t7PairStart[i + 1] += t7PairStart[i];
-  t7Slice = new Uint16Array(total);
-  t7Dist = new Uint8Array(total);
-  for (let i = 0; i < total; i++) {
-    t7Slice[i] = visited[i] & 511;
-    t7Dist[i] = visitedDist[i];
-  }
+  t7Packed = new Uint16Array(total);
+  for (let i = 0; i < total; i++) t7Packed[i] = ((visited[i] & 511) << 3) | visitedDist[i];
 }
 function t7Lookup(twist, flip, slice) {
   const p = twist * N_FLIP + flip;
   let lo = t7PairStart[p], hi = t7PairStart[p + 1] - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const v = t7Slice[mid];
-    if (v === slice) return t7Dist[mid];
+    const v = t7Packed[mid] >> 3;
+    if (v === slice) return t7Packed[mid] & 7;
     if (v < slice) lo = mid + 1; else hi = mid - 1;
   }
   return -1;
@@ -812,7 +855,7 @@ function t7Lookup(twist, flip, slice) {
 
 let twistMove, flipMove, sliceMove, cornerMove2, edgeMove2, slicePermMove, cornerMove18;
 let sliceSortedMove;
-let pruneTS, pruneFS, pruneTF, pruneCS, pruneES, cornerDist, edge7Dist, edge7OfEdge, ctD;
+let pruneTS, pruneFS, pruneCS, pruneES, cornerDist, edge7Dist, edge7OfEdge, ctD;
 // Corner-permutation parity flips under quarter turns, stays under half turns. Phase-2 pruning
 // tables carry parity because a parity mismatch makes an exact phase-2 bound unreachable.
 const PARITY_FLIP2 = MOVES2.map((m) => (m % 3 === 1 ? 0 : 1));
@@ -832,7 +875,6 @@ function initTables() {
   slicePermMove = buildSlicePermMove();
   pruneTS = bfsPair(N_TWIST, N_SLICE, twistMove, sliceMove, all18);
   pruneFS = bfsPair(N_FLIP, N_SLICE, flipMove, sliceMove, all18);
-  pruneTF = bfsPair(N_TWIST, N_FLIP, twistMove, flipMove, all18);
   pruneCS = bfsPairParity(N_PERM, N_SPERM, cornerMove2, slicePermMove);
   pruneES = bfsPairParity(N_PERM, N_SPERM, edgeMove2, slicePermMove);
   // Corner-permutation pattern database over all 18 moves: an admissible bound on the moves
@@ -844,6 +886,15 @@ function initTables() {
   // Edge pattern database: positions and order of the seven UD edges 0..6 under all 18 moves.
   buildEdge7Tables();
   edge7Dist = bfsEdge7();
+  { // Pack the 7-edge table two values per byte (clamped at 15, still admissible) so it
+    // stays cache-resident during search.
+    const pk = new Uint8Array((N_EDGE7 + 1) >> 1);
+    for (let i = 0; i < N_EDGE7; i++) {
+      const v = edge7Dist[i] > 15 ? 15 : edge7Dist[i];
+      if (i & 1) pk[i >> 1] |= v << 4; else pk[i >> 1] = v;
+    }
+    edge7Dist = pk;
+  }
   edge7OfEdge = new Int32Array(N_PERM);
   {
     const ep = new Int8Array(12);
@@ -856,7 +907,6 @@ function initTables() {
     }
   }
   sliceSortedMove = buildMoveTable(11880, setSliceSorted, getSliceSorted, all18);
-  buildOrder8Tables();
   ctD = buildCtD(buildCornerDist2());
   buildT7();
   buildPhase2Table();
@@ -866,7 +916,7 @@ function initTables() {
 // keyed by (corner, edge, slicePerm, parity), storing its exact distance and the next move
 // toward solved. A state absent from the table is more than MITM_R moves away, which also
 // strengthens the heuristic everywhere else.
-const MITM_R = 7;
+const MITM_R = 6;
 const MITM_CAP = 1 << 24;
 const mitmKeys = new Float64Array(MITM_CAP);
 const mitmVals = new Uint8Array(MITM_CAP);
@@ -906,16 +956,24 @@ function buildPhase2Table() {
   }
 }
 // Exact phase-2 distance when the state is in the table, else a lower bound above MITM_R.
+function e7At(i) {
+  const b = edge7Dist[i >> 1];
+  return (i & 1) ? b >> 4 : b & 15;
+}
+function ctDAt(idx) {
+  const b = ctD[idx >> 1];
+  return (idx & 1) ? b >> 4 : b & 15;
+}
 function dist2x(corner, edge, sp, parity) {
   const v = mitmLookup(phase2Key(corner, edge, sp, parity));
   if (v === 1) return 0;
   if (v > 0) return (v / 16) | 0;
-  return Math.max(dist2(corner, edge, sp, parity), edge7Dist[edge7OfEdge[edge]], MITM_R + 1);
+  return Math.max(dist2(corner, edge, sp, parity), e7At(edge7OfEdge[edge]), MITM_R + 1);
 }
 
 // ------------------------------------------------------------------ search
 
-const dist1 = (twist, flip, slice) => Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice], pruneTF[twist * N_FLIP + flip]);
+const dist1 = (twist, flip, slice) => Math.max(pruneTS[twist * N_SLICE + slice], pruneFS[flip * N_SLICE + slice]);
 const dist2 = (corner, edge, sp, parity) => Math.max(pruneCS[(corner * N_SPERM + sp) * 2 + parity], pruneES[(edge * N_SPERM + sp) * 2 + parity]);
 // Exact phase-1 distance from the T7 table, else the pairwise bound raised to 8 (absence
 // from the table proves distance at least 8).
@@ -931,8 +989,8 @@ function h1eff(twist, flip, slice) {
 function nodeBound(twist, flip, slice, corner, parity, e7c, e7r) {
   return Math.max(
     h1eff(twist, flip, slice),
-    ctD[canonCT(corner, twist)],
-    edge7Dist[e7c * 5040 + e7r],
+    ctDAt(canonCT(corner, twist)),
+    e7At(e7c * 5040 + e7r),
   );
 }
 
@@ -961,7 +1019,7 @@ function orderMoves(depth, corner, edge, sp, parity, lastFace) {
     const ne = edgeMove2[edge * 10 + mi];
     const ns = slicePermMove[sp * 10 + mi];
     const np = parity ^ PARITY_FLIP2[mi];
-    sDist[base + n] = Math.max(dist2(nc, ne, ns, np), edge7Dist[edge7OfEdge[ne]]);
+    sDist[base + n] = Math.max(dist2(nc, ne, ns, np), e7At(edge7OfEdge[ne]));
     sMove[base + n] = MOVES2[mi];
     sC[base + n] = nc; sE[base + n] = ne; sS[base + n] = ns; sP[base + n] = np;
     n++;
@@ -999,7 +1057,7 @@ function dfs2bb(st, depth, remaining, corner, edge, sp, parity, lastFace) {
     }
     return dd;
   }
-  if (Math.max(dist2(corner, edge, sp, parity), edge7Dist[edge7OfEdge[edge]], MITM_R + 1) > remaining) return -1;
+  if (Math.max(dist2(corner, edge, sp, parity), e7At(edge7OfEdge[edge]), MITM_R + 1) > remaining) return -1;
   const mkey = phase2Key(corner, edge, sp, parity) * 7 + lastFace;
   const mslot = memoSlot(mkey);
   if (memoVals[mslot] > remaining) return -1; // proven: no solution within remaining (stored = proven bound + 1)
@@ -1020,7 +1078,7 @@ function dfs2bb(st, depth, remaining, corner, edge, sp, parity, lastFace) {
 function tryCandidate(st, cand) {
   const { d1, moves1, corner, edge, sp, parity, d2min } = cand;
   const lastFace = d1 === 0 ? 6 : (moves1[d1 - 1] / 3) | 0;
-  const limit = st.best - 1 - d1;
+  const limit = st.cap - 1 - d1;
   for (let bound = d2min; bound <= limit; bound++) {
     const found = dfs2bb(st, 0, bound, corner, edge, sp, parity, lastFace);
     if (found >= 0) {
@@ -1044,11 +1102,12 @@ function drainPending(st) {
   st.pending.sort((a, b) => (a.d1 + a.d2min) - (b.d1 + b.d2min) || a.d1 - b.d1 || a.corner - b.corner || a.edge - b.edge || a.sp - b.sp);
   for (let i = 0; i < st.pending.length; i++) {
     const cand = st.pending[i];
-    if (cand.d1 + cand.d2min >= st.best) continue;
+    if (cand.d1 + cand.d2min >= st.cap) continue;
     if (!considerCand(st, cand)) {
       st.pending = st.pending.slice(i);
       return false;
     }
+    if (st.best <= st.targetF) { st.done = true; return true; }
   }
   st.pending = [];
   return true;
@@ -1067,99 +1126,149 @@ function makeViewState(cubie) {
   const st = {
     twist0, flip0, slice0, corner0, parity0,
     e7c0: (e70 / 5040) | 0, e7r0: e70 % 5040,
-    ss0: getSliceSorted(cubie), udo0: getUdOrder(cubie),
+    ss0: getSliceSorted(cubie), ep0: Int8Array.from(cubie.ep),
     d1min: dist1(twist0, flip0, slice0),
     lb: 0,
-    best: 25, bestMoves: null, spent: 0, spentLimit: 0, aborted: false,
+    best: 25, bestMoves: null, targetF: 0, cap: 25, spent: 0, spentLimit: 0, aborted: false,
     d1: 0, depth: -1, done: false, visits: 0,
-    pending: [], seenStates: new Set(), nextDrain: 100000,
-    path: new Int8Array(32),
+    pending: [], seenStates: new Set(), nextDrain: 8000,
+    path: new Int8Array(32), epA: new Int8Array(12), epB: new Int8Array(12),
     fTwist: new Int32Array(MAXD), fSlice: new Int32Array(MAXD), fFlip: new Int32Array(MAXD),
     fCorner: new Int32Array(MAXD), fParity: new Int8Array(MAXD),
     fE7c: new Int32Array(MAXD), fE7r: new Int32Array(MAXD),
-    fSs: new Int32Array(MAXD), fUdo: new Int32Array(MAXD),
+    fSs: new Int32Array(MAXD),
     fLastFace: new Int8Array(MAXD), fRem: new Int8Array(MAXD),
     fChildIdx: new Int8Array(MAXD), fChildCount: new Int8Array(MAXD),
     cMove: new Int8Array(MAXD * 18), cTwist: new Int32Array(MAXD * 18), cSlice: new Int32Array(MAXD * 18),
     cFlip: new Int32Array(MAXD * 18), cCorner: new Int32Array(MAXD * 18), cParity: new Int8Array(MAXD * 18),
     cE7c: new Int32Array(MAXD * 18), cE7r: new Int32Array(MAXD * 18),
-    cSs: new Int32Array(MAXD * 18), cUdo: new Int32Array(MAXD * 18),
+    cSs: new Int32Array(MAXD * 18), cIdx: new Int8Array(MAXD * 18),
     cH1: new Int8Array(MAXD * 18), cBnd: new Int8Array(MAXD * 18),
   };
   st.lb = nodeBound(twist0, flip0, slice0, corner0, parity0, st.e7c0, st.e7r0);
+  st.targetF = st.lb;
+  st.cap = st.lb + 1;
   st.d1 = st.d1min;
   return st;
-}
-function swapChild(st, a, b) {
-  let t;
-  t = st.cMove[a]; st.cMove[a] = st.cMove[b]; st.cMove[b] = t;
-  t = st.cTwist[a]; st.cTwist[a] = st.cTwist[b]; st.cTwist[b] = t;
-  t = st.cSlice[a]; st.cSlice[a] = st.cSlice[b]; st.cSlice[b] = t;
-  t = st.cFlip[a]; st.cFlip[a] = st.cFlip[b]; st.cFlip[b] = t;
-  t = st.cCorner[a]; st.cCorner[a] = st.cCorner[b]; st.cCorner[b] = t;
-  t = st.cParity[a]; st.cParity[a] = st.cParity[b]; st.cParity[b] = t;
-  t = st.cE7c[a]; st.cE7c[a] = st.cE7c[b]; st.cE7c[b] = t;
-  t = st.cE7r[a]; st.cE7r[a] = st.cE7r[b]; st.cE7r[b] = t;
-  t = st.cSs[a]; st.cSs[a] = st.cSs[b]; st.cSs[b] = t;
-  t = st.cUdo[a]; st.cUdo[a] = st.cUdo[b]; st.cUdo[b] = t;
-  t = st.cH1[a]; st.cH1[a] = st.cH1[b]; st.cH1[b] = t;
-  t = st.cBnd[a]; st.cBnd[a] = st.cBnd[b]; st.cBnd[b] = t;
 }
 function genChildren(st, depth) {
   const twist = st.fTwist[depth], slice = st.fSlice[depth], flip = st.fFlip[depth];
   const corner = st.fCorner[depth], parity = st.fParity[depth];
   const e7c = st.fE7c[depth], e7r = st.fE7r[depth];
-  const ss = st.fSs[depth], udo = st.fUdo[depth];
+  const ss = st.fSs[depth];
   const allowed = NEXT1[st.fLastFace[depth]];
   st.spent += allowed.length;
   if (st.spent > st.spentLimit) { st.aborted = true; return; }
   const nd = depth + 1, nr = st.fRem[depth] - 1;
+  const best = st.cap;
   const base = depth * 18;
+  const tM = twistMove, sM = sliceMove, fM = flipMove, cM = cornerMove18;
+  const pTS = pruneTS, pFS = pruneFS;
+  const tPS = t7PairStart, tPk = t7Packed;
+  const cMask = canonSigMask, cBlk = canonBlk, cSi = canonSi, tSym = twistSym, ct = ctD;
+  const ePT = e7PosTrans, oT7 = orderTrans7, ePI = e7PermId7, e7D = edge7Dist, sSM = sliceSortedMove;
+  const nPerms7 = e7NPerms7;
+  const cMove = st.cMove, cTwist = st.cTwist, cSlice = st.cSlice, cFlip = st.cFlip;
+  const cCorner = st.cCorner, cParity = st.cParity, cE7c = st.cE7c, cE7r = st.cE7r;
+  const cSs = st.cSs, cH1 = st.cH1, cBnd = st.cBnd, cIdx = st.cIdx;
+  const tw18 = twist * 18, sl18 = slice * 18, fl18 = flip * 18, co18 = corner * 18;
+  const e7c18 = e7c * 18, ss18 = ss * 18, e7rBase = e7r * nPerms7;
   let n = 0;
   for (let k = 0; k < allowed.length; k++) {
     const m = allowed[k];
-    const nt = twistMove[twist * 18 + m];
-    const ns = sliceMove[slice * 18 + m];
-    const nf = flipMove[flip * 18 + m];
-    const ex = t7Lookup(nt, nf, ns);
-    const h1e = ex >= 0 ? ex : Math.max(pruneTS[nt * N_SLICE + ns], pruneFS[nf * N_SLICE + ns], pruneTF[nt * N_FLIP + nf], 8);
+    const nt = tM[tw18 + m];
+    const ns = sM[sl18 + m];
+    const nf = fM[fl18 + m];
+    if (nr === 0 && (nt !== 0 || nf !== 0 || ns !== 0)) continue;
+    const p = nt * N_FLIP + nf;
+    let lo = tPS[p], hi = tPS[p + 1] - 1, ex = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = tPk[mid] >> 3;
+      if (v === ns) { ex = tPk[mid] & 7; break; }
+      if (v < ns) lo = mid + 1; else hi = mid - 1;
+    }
+    let h1e;
+    if (nr === 0) {
+      h1e = 0;
+    } else if (ex >= 0) h1e = ex;
+    else {
+      if (nr < 8) continue; // absence from T7 proves phase-1 distance at least 8
+      h1e = pTS[nt * N_SLICE + ns];
+      const b2 = pFS[nf * N_SLICE + ns]; if (b2 > h1e) h1e = b2;
+      if (h1e < 8) h1e = 8;
+    }
     if (h1e > nr) continue;
-    const nc = cornerMove18[corner * 18 + m];
-    const np = parity ^ (m % 3 === 1 ? 0 : 1);
-    const nc7 = e7PosTrans[e7c * 18 + m];
-    const nr7 = orderTrans7[e7r * e7NPerms7 + e7PermId7[e7c * 18 + m]];
-    const bnd = Math.max(h1e, ctD[canonCT(nc, nt)], edge7Dist[nc7 * 5040 + nr7]);
-    if (nd + bnd >= st.best) continue;
+    const nc = cM[co18 + m];
+    const nc7 = ePT[e7c18 + m];
+    const nr7 = oT7[e7rBase + ePI[e7c18 + m]];
+    const si0 = cSi[nc];
+    let tv;
+    if (si0 >= 0) tv = tSym[si0 * N_TWIST + nt];
+    else {
+      let mask = cMask[nc];
+      tv = 2187;
+      while (mask !== 0) {
+        const si = 31 - Math.clz32(mask & -mask);
+        const v = tSym[si * N_TWIST + nt];
+        if (v < tv) tv = v;
+        mask &= mask - 1;
+      }
+    }
+    const ci2 = cBlk[nc] + tv; const cb = ct[ci2 >> 1]; let bnd = (ci2 & 1) ? cb >> 4 : cb & 15;
+    const ei = nc7 * 5040 + nr7; const eb = e7D[ei >> 1]; const e7b = (ei & 1) ? eb >> 4 : eb & 15; if (e7b > bnd) bnd = e7b;
+    if (h1e > bnd) bnd = h1e;
+    if (nd + bnd >= best) continue;
     const i = base + n;
-    st.cMove[i] = m; st.cTwist[i] = nt; st.cSlice[i] = ns; st.cFlip[i] = nf;
-    st.cCorner[i] = nc; st.cParity[i] = np; st.cE7c[i] = nc7; st.cE7r[i] = nr7;
-    st.cSs[i] = sliceSortedMove[ss * 18 + m]; st.cUdo[i] = composeOrder8(udo, perm8Packed[slice * 18 + m]);
-    st.cH1[i] = h1e; st.cBnd[i] = bnd;
+    cMove[i] = m; cTwist[i] = nt; cSlice[i] = ns; cFlip[i] = nf;
+    cCorner[i] = nc; cParity[i] = parity ^ (m % 3 === 1 ? 0 : 1); cE7c[i] = nc7; cE7r[i] = nr7;
+    cSs[i] = sSM[ss18 + m];
+    cH1[i] = h1e; cBnd[i] = bnd;
+    cIdx[i] = n;
     n++;
   }
   for (let i = 1; i < n; i++) {
-    let j = i;
-    while (j > 0) {
-      const a = base + j, b = base + j - 1;
-      if (st.cH1[a] < st.cH1[b] || (st.cH1[a] === st.cH1[b] && (st.cBnd[a] < st.cBnd[b] || (st.cBnd[a] === st.cBnd[b] && st.cMove[a] < st.cMove[b])))) {
-        swapChild(st, a, b);
-        j--;
-      } else break;
+    const v = cIdx[base + i];
+    const vh = cH1[base + v], vb = cBnd[base + v], vm = cMove[base + v];
+    let j = i - 1;
+    while (j >= 0) {
+      const u = cIdx[base + j];
+      const uh = cH1[base + u];
+      if (uh < vh || (uh === vh && (cBnd[base + u] < vb || (cBnd[base + u] === vb && cMove[base + u] < vm)))) break;
+      cIdx[base + j + 1] = u;
+      j--;
     }
+    cIdx[base + j + 1] = v;
   }
   st.fChildCount[depth] = n;
   st.fChildIdx[depth] = 0;
 }
+// Edge permutation of a G1 leaf, replayed from the view's edge permutation along the
+// phase-1 path. Tracking it incrementally would cost a packed-permutation composition
+// per generated child; leaves are rare, so replaying there is far cheaper. At a G1 leaf
+// the UD edges occupy positions 0..7, so the replayed rank is the phase-2 edge coordinate.
+function replayEdge(st, depth) {
+  let src = st.epA, dst = st.epB;
+  src.set(st.ep0);
+  for (let i = 0; i < depth; i++) {
+    const mep = MOVE_CUBIE[st.path[i]].ep;
+    for (let to = 0; to < 12; to++) dst[to] = src[mep[to]];
+    const t = src; src = dst; dst = t;
+  }
+  return permRank(src.subarray(0, 8));
+}
 function runView(st, sliceCap, firstOnly) {
   st.spentLimit = st.spent + sliceCap;
   st.aborted = false;
+  if (!firstOnly && st.best <= st.targetF) { st.done = true; return; }
+  st.cap = firstOnly ? 25 : st.best;
   while (!st.done) {
     if (st.depth < 0) {
-      if (st.d1 > Math.min(st.d1min + 14, st.best - 1)) { st.done = true; break; }
+      if (st.d1 > Math.min(st.d1min + 14, st.cap - 1)) { st.done = true; break; }
       st.fTwist[0] = st.twist0; st.fSlice[0] = st.slice0; st.fFlip[0] = st.flip0;
       st.fCorner[0] = st.corner0; st.fParity[0] = st.parity0;
       st.fE7c[0] = st.e7c0; st.fE7r[0] = st.e7r0;
-      st.fSs[0] = st.ss0; st.fUdo[0] = st.udo0;
+      st.fSs[0] = st.ss0;
       st.fLastFace[0] = 6; st.fRem[0] = st.d1;
       st.depth = 0;
       st.d1++;
@@ -1177,30 +1286,31 @@ function runView(st, sliceCap, firstOnly) {
         cand = {
           d1: depth,
           moves1: Array.from(st.path.subarray(0, depth)),
-          corner: st.fCorner[depth], edge: st.fUdo[depth], sp: st.fSs[depth] % 24, parity: st.fParity[depth],
+          corner: st.fCorner[depth], edge: replayEdge(st, depth), sp: st.fSs[depth] % 24, parity: st.fParity[depth],
           d2min: 0,
         };
         cand.d2min = dist2x(cand.corner, cand.edge, cand.sp, cand.parity);
       }
       st.depth--;
-      if (cand && cand.d1 + cand.d2min < st.best) {
+      if (cand && cand.d1 + cand.d2min < st.cap) {
         if (firstOnly || cand.d2min <= 10) {
           if (!considerCand(st, cand)) { st.pending.push(cand); return; }
           if (firstOnly && st.bestMoves) return;
+          if (!firstOnly && st.best <= st.targetF) { st.done = true; return; }
         } else st.pending.push(cand);
       }
       if (st.spent > st.spentLimit) return;
       continue;
     }
     if (st.fChildIdx[depth] < st.fChildCount[depth]) {
-      const i = depth * 18 + st.fChildIdx[depth]++;
+      const i = depth * 18 + st.cIdx[depth * 18 + st.fChildIdx[depth]++];
       const nd = depth + 1;
-      if (nd + st.cBnd[i] >= st.best) continue;
+      if (nd + st.cBnd[i] >= st.cap) continue;
       st.path[depth] = st.cMove[i];
       st.fTwist[nd] = st.cTwist[i]; st.fSlice[nd] = st.cSlice[i]; st.fFlip[nd] = st.cFlip[i];
       st.fCorner[nd] = st.cCorner[i]; st.fParity[nd] = st.cParity[i];
       st.fE7c[nd] = st.cE7c[i]; st.fE7r[nd] = st.cE7r[i];
-      st.fSs[nd] = st.cSs[i]; st.fUdo[nd] = st.cUdo[i];
+      st.fSs[nd] = st.cSs[i];
       st.fLastFace[nd] = (st.cMove[i] / 3) | 0;
       st.fRem[nd] = st.fRem[depth] - 1;
       st.depth = nd;
@@ -1216,7 +1326,7 @@ function runView(st, sliceCap, firstOnly) {
     }
     st.depth--;
     if (st.spent >= st.nextDrain && !firstOnly) {
-      st.nextDrain = st.spent + 100000;
+      st.nextDrain = st.spent + 8000;
       if (!drainPending(st)) return;
     }
     if (st.spent > st.spentLimit) return;
@@ -1297,8 +1407,8 @@ function unrotateMoves(moves, rot) {
 
 // ------------------------------------------------------------------ driver
 
-const QUICK_CAP = 2000000;
-const TOTAL_BUDGET = 90000000;
+const QUICK_CAP = 300000;
+const TOTAL_BUDGET = 120000000;
 
 function solveSet(cubes) {
   const states = cubes.map((cubie) => {
@@ -1327,24 +1437,50 @@ function solveSet(cubes) {
     cst.spent += used;
     if (view.st.bestMoves && view.st.best < cst.best) accept(cst, view);
   };
-  // Quick pass: a first solution for every cube before any optimisation.
+  // Stage A: a first solution for every cube before any optimisation.
   for (const cst of states) {
     if (pool <= 0) break;
-    runPair(cst, cst.views[0], Math.min(QUICK_CAP, pool), false);
-    if (!cst.moves && pool > 0) runPair(cst, cst.views[0], Math.min(QUICK_CAP, pool), true);
+    runPair(cst, cst.views[0], Math.min(QUICK_CAP, pool), true);
   }
-  // Optimisation ladder over resumable view states: always serve the (cube, view) pair with
-  // the largest remaining gap (cube best minus view lower bound), with geometrically growing
-  // slices per pair. Resumption means no slice ever redoes shallow work, and the shared
-  // phase-2 memo carries proofs across pairs.
+  // Stage B: a short probe of every view. The probe finds incumbents and, just as
+  // importantly, reveals which views make deep batch progress -- the views worth funding.
+  for (const cst of states) {
+    for (const view of cst.views) {
+      if (pool <= 0) break;
+      if (!view.st.done) runPair(cst, view, Math.min(800000, pool), false);
+    }
+  }
+  // Stage C: fund the two most promising views per cube with deep, growing slices. A view
+  // ranks by the best solution it found, then by batch depth reached (a view whose batches
+  // advance quickly has a small tree), then by lower bound. Serving always picks the
+  // largest remaining gap, which sticks to one pair until it improves or is proven, so
+  // slices accumulate into the deep batches where better solutions hide. Per-pair funding
+  // is capped until every focused pair has had its share.
+  for (const cst of states) {
+    const ranked = cst.views.slice().sort((a, b) => {
+      const ka = a.st.bestMoves ? a.st.best : 25;
+      const kb = b.st.bestMoves ? b.st.best : 25;
+      return ka - kb || b.st.d1 - a.st.d1 || a.st.lb - b.st.lb;
+    });
+    cst.focus = ranked.slice(0, 2);
+  }
   while (pool > 0) {
+    let anyUnder3 = false;
+    states.forEach((cst) => {
+      cst.focus.forEach((view) => {
+        if (!view.st.done && cst.best > Math.max(view.st.lb, view.st.targetF) && view.st.visits < 3) anyUnder3 = true;
+      });
+    });
+    const capTier = anyUnder3 ? 3 : 6;
     let pick = null;
     let pickGap = -1;
     states.forEach((cst, ci) => {
       if (cst.best <= cst.lb) return;
-      cst.views.forEach((view, vi) => {
-        if (view.st.done || cst.best <= view.st.lb) return;
-        const gap = cst.best - view.st.lb;
+      cst.focus.forEach((view) => {
+        const vlb = Math.max(view.st.lb, view.st.targetF);
+        if (view.st.done || cst.best <= vlb || view.st.visits >= capTier) return;
+        const gap = cst.best - vlb;
+        const vi = cst.views.indexOf(view);
         if (gap > pickGap || (gap === pickGap && pick && (ci < pick.ci || (ci === pick.ci && vi < pick.vi)))) {
           pickGap = gap;
           pick = { cst, view, ci, vi };
@@ -1352,14 +1488,14 @@ function solveSet(cubes) {
       });
     });
     if (!pick) break;
-    const slice = Math.min(pool, Math.round(120000 * Math.pow(1.7, pick.view.st.visits)));
+    const slice = Math.min(pool, Math.round(2000000 * Math.pow(2.0, pick.view.st.visits)));
     pick.view.st.visits++;
     runPair(pick.cst, pick.view, slice, false);
   }
   // Fallback: a cube still without a solution gets one long first-solution run.
   for (const cst of states) {
     if (!cst.moves) {
-      runView(cst.views[0].st, 60000000, true);
+      runView(cst.views[0].st, 3000000, true);
       if (cst.views[0].st.bestMoves) accept(cst, cst.views[0]);
     }
   }
