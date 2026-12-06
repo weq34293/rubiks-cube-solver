@@ -1722,7 +1722,7 @@ function runViewAny(st, sliceCap, firstOnly) {
 }
 
 const QUICK_CAP = 300000;
-const TOTAL_BUDGET = 140000000;
+const TOTAL_BUDGET = 190000000;
 
 function solveSet(cubes) {
   const states = cubes.map((cubie) => {
