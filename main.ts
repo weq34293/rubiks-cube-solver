@@ -650,7 +650,7 @@ function canonCT(c, t) {
 function buildCtD(cornerDist2) {
   buildSymTables();
   buildCanonTables();
-  const dist = new Uint8Array((canonNBlk * N_TWIST + 1) >> 1).fill(255);
+  const dist = (WASM_VIEWS ? WASM_VIEWS.ctD : new Uint8Array((canonNBlk * N_TWIST + 1) >> 1)).fill(255);
   const WORDS_PER_C = 69;
   const words = N_PERM * WORDS_PER_C;
   let cur = new Uint32Array(words), next = new Uint32Array(words);
@@ -840,7 +840,11 @@ function buildCssD() {
     }
     return xv;
   };
-  const dist = new Uint8Array(nBlk * Nx).fill(255);
+  // dist is nibble-packed (15 = unset; every written value is at most 13), halving
+  // the builder's transient footprint; the packed form is the final table.
+  const dist = (WASM_VIEWS ? WASM_VIEWS.cssD : new Uint8Array((nBlk * Nx + 1) >> 1)).fill(255);
+  const dGet = (idx) => { const b = dist[idx >> 1]; return (idx & 1) ? b >> 4 : b & 15; };
+  const dSet = (idx, v) => { const bi = idx >> 1; dist[bi] = (idx & 1) ? (dist[bi] & 15) | (v << 4) : (dist[bi] & 240) | v; };
   const srcByCost = [];
   for (let c = 0; c < N_PERM; c++) {
     for (let x = Nx - 24; x < Nx; x++) {
@@ -856,8 +860,8 @@ function buildCssD() {
   for (let d = 0; d <= 7; d++) {
     const srcs = srcByCost[d];
     if (srcs) for (const idx of srcs) {
-      if (dist[idx] === 255) {
-        dist[idx] = d;
+      if (dGet(idx) === 15) {
+        dSet(idx, d);
         const b = (idx / Nx) | 0, xv = idx - b * Nx;
         cur[b * WORDS + (xv >> 5)] |= 1 << (xv & 31);
         if (!actC[b]) { actC[b] = 1; curList[curN++] = b; }
@@ -890,8 +894,8 @@ function buildCssD() {
           for (let i = 0; i < tn; i++) {
             const xv = ssSym[tsBase + sliceSortedMove[xlist[i] * 18 + m]];
             const idx = sBase + xv;
-            if (dist[idx] === 255) {
-              dist[idx] = d1;
+            if (dGet(idx) === 15) {
+              dSet(idx, d1);
               next[nwBase + (xv >> 5)] |= 1 << (xv & 31);
               if (!actN[nb]) { actN[nb] = 1; nextList[nextN++] = nb; }
             }
@@ -909,8 +913,8 @@ function buildCssD() {
               mask &= mask - 1;
             }
             const idx = sBase + xv;
-            if (dist[idx] === 255) {
-              dist[idx] = d1;
+            if (dGet(idx) === 15) {
+              dSet(idx, d1);
               next[nwBase + (xv >> 5)] |= 1 << (xv & 31);
               if (!actN[nb]) { actN[nb] = 1; nextList[nextN++] = nb; }
             }
@@ -927,14 +931,16 @@ function buildCssD() {
   }
   for (let d = 8; d < srcByCost.length; d++) {
     const srcs = srcByCost[d];
-    if (srcs) for (const idx of srcs) if (dist[idx] === 255) dist[idx] = d;
+    if (srcs) for (const idx of srcs) if (dGet(idx) === 15) dSet(idx, d);
   }
-  const pk = new Uint8Array((dist.length + 1) >> 1);
+  // Unreached states have distance at least 9; fill 9 (admissible).
   for (let i = 0; i < dist.length; i++) {
-    const v = dist[i] === 255 ? 9 : dist[i];
-    if (i & 1) pk[i >> 1] |= v << 4; else pk[i >> 1] = v;
+    const b = dist[i];
+    if (b === 255) dist[i] = 0x99;
+    else if ((b & 15) === 15) dist[i] = (b & 240) | 9;
+    else if ((b >> 4) === 15) dist[i] = (b & 15) | (9 << 4);
   }
-  return pk;
+  return dist;
 }
 function cssDAt(c, x) {
   let mask = canonSigMask[c];
@@ -954,6 +960,11 @@ function cssDAt(c, x) {
 // A state absent from the table has exact distance at least 8, which sharpens the pairwise
 // bound wherever it underestimates.
 let t7PairStart, t7Packed;
+// Set by the WASM glue (when present) before initTables runs: builders write the large
+// bound tables directly into WASM memory views instead of JS arrays, and WASM_PATH
+// skips the JS-only memo/MITM allocations. Both stay inert on the pure-JS path.
+let WASM_VIEWS = null;
+let WASM_PATH = false;
 function radixSort32(a, tmpBuf) {
   const n = a.length;
   const tmp = tmpBuf.subarray(0, n);
@@ -969,53 +980,78 @@ function radixSort32(a, tmpBuf) {
   for (let i = 0; i < n; i++) a[cnt[tmp[i] >>> 16]++] = tmp[i];
 }
 function buildT7() {
-  let visited = new Uint32Array([0]);
-  let visitedDist = new Uint8Array([0]);
-  let frontier = visited;
-  let nbBuf = new Uint32Array(1024), freshBuf = new Uint32Array(1024), sortTmp = new Uint32Array(1024);
+  // visited lives in one capacity-managed buffer; each level merges its fresh keys
+  // into the buffer in place from the back, so the builder never holds two copies
+  // of the visited set (keeps peak RSS down).
+  let visBuf = new Uint32Array(1024);
+  let visDistBuf = new Uint8Array(1024);
+  visBuf[0] = 0;
+  visDistBuf[0] = 0;
+  let visLen = 1;
+  let frontier = visBuf.subarray(0, 1);
+  // Neighbours are generated in frontier chunks so the sort buffers stay small
+  // (the unchunked version transiently allocated several hundred MB at level 7).
+  const CHUNK = 1 << 17;
+  const nbBuf = new Uint32Array(CHUNK * 18), sortTmp = new Uint32Array(CHUNK * 18);
+  let freshBuf = new Uint32Array(1024);
+  let frontierBuf = new Uint32Array(1024);
   for (let d = 1; d <= 7; d++) {
-    const need = frontier.length * 18;
-    if (nbBuf.length < need) { nbBuf = new Uint32Array(need); freshBuf = new Uint32Array(need); sortTmp = new Uint32Array(need); }
-    const nb = nbBuf.subarray(0, need);
-    let idx = 0;
-    for (let i = 0; i < frontier.length; i++) {
-      const key = frontier[i];
-      const twist = key >>> 20, flip = (key >>> 9) & 2047, slice = key & 511;
-      const tB = twist * 18, fB = flip * 18, sB = slice * 18;
-      for (let m = 0; m < 18; m++) nb[idx++] = (twistMove[tB + m] << 20) | (flipMove[fB + m] << 9) | sliceMove[sB + m];
-    }
-    radixSort32(nb, sortTmp);
-    // Dedupe against visited (both sorted) with a two-pointer merge.
     let freshLen = 0;
-    let vi = 0;
-    let prev = -1;
-    for (let i = 0; i < nb.length; i++) {
-      const key = nb[i];
-      if (key === prev) continue;
-      prev = key;
-      while (vi < visited.length && visited[vi] < key) vi++;
-      if (vi < visited.length && visited[vi] === key) continue;
-      freshBuf[freshLen++] = key;
+    for (let cs = 0; cs < frontier.length; cs += CHUNK) {
+      const cn = Math.min(CHUNK, frontier.length - cs);
+      const nb = nbBuf.subarray(0, cn * 18);
+      let idx = 0;
+      for (let i = 0; i < cn; i++) {
+        const key = frontier[cs + i];
+        const twist = key >>> 20, flip = (key >>> 9) & 2047, slice = key & 511;
+        const tB = twist * 18, fB = flip * 18, sB = slice * 18;
+        for (let m = 0; m < 18; m++) nb[idx++] = (twistMove[tB + m] << 20) | (flipMove[fB + m] << 9) | sliceMove[sB + m];
+      }
+      radixSort32(nb, sortTmp);
+      let vi = 0;
+      let prev = -1;
+      for (let i = 0; i < nb.length; i++) {
+        const key = nb[i];
+        if (key === prev) continue;
+        prev = key;
+        while (vi < visLen && visBuf[vi] < key) vi++;
+        if (vi < visLen && visBuf[vi] === key) continue;
+        if (freshLen === freshBuf.length) { const nf = new Uint32Array(freshBuf.length + CHUNK * 4); nf.set(freshBuf); freshBuf = nf; }
+        freshBuf[freshLen++] = key;
+      }
     }
-    frontier = freshBuf.subarray(0, freshLen);
-    const merged = new Uint32Array(visited.length + frontier.length);
-    const mergedDist = new Uint8Array(visited.length + frontier.length);
-    let i = 0, j = 0, k = 0;
-    while (i < visited.length && j < frontier.length) {
-      if (visited[i] < frontier[j]) { merged[k] = visited[i]; mergedDist[k] = visitedDist[i]; i++; }
-      else { merged[k] = frontier[j]; mergedDist[k] = d; j++; }
-      k++;
+    const fresh = freshBuf.subarray(0, freshLen);
+    radixSort32(fresh, freshLen <= sortTmp.length ? sortTmp : new Uint32Array(freshLen));
+    let fn = 0;
+    for (let i = 0; i < freshLen; i++) if (i === 0 || fresh[i] !== fresh[i - 1]) fresh[fn++] = fresh[i];
+    if (frontierBuf.length < fn) frontierBuf = new Uint32Array(fn);
+    frontierBuf.set(fresh.subarray(0, fn));
+    frontier = frontierBuf.subarray(0, fn);
+    // In-place merge of frontier into visBuf[0..visLen), from the back.
+    const needLen = visLen + fn;
+    if (visBuf.length < needLen) {
+      const nb2 = new Uint32Array(needLen);
+      nb2.set(visBuf.subarray(0, visLen));
+      visBuf = nb2;
+      const nd2 = new Uint8Array(needLen);
+      nd2.set(visDistBuf.subarray(0, visLen));
+      visDistBuf = nd2;
     }
-    while (i < visited.length) { merged[k] = visited[i]; mergedDist[k] = visitedDist[i]; i++; k++; }
-    while (j < frontier.length) { merged[k] = frontier[j]; mergedDist[k] = d; j++; k++; }
-    visited = merged;
-    visitedDist = mergedDist;
+    let i = visLen - 1, j = fn - 1, k = needLen - 1;
+    while (j >= 0) {
+      if (i >= 0 && visBuf[i] > frontier[j]) { visBuf[k] = visBuf[i]; visDistBuf[k] = visDistBuf[i]; i--; }
+      else { visBuf[k] = frontier[j]; visDistBuf[k] = d; j--; }
+      k--;
+    }
+    visLen = needLen;
   }
-  const total = visited.length;
-  t7PairStart = new Int32Array(N_TWIST * N_FLIP + 1);
+  const visited = visBuf.subarray(0, visLen);
+  const visitedDist = visDistBuf.subarray(0, visLen);
+  const total = visLen;
+  t7PairStart = WASM_VIEWS ? WASM_VIEWS.t7PairStart : new Int32Array(N_TWIST * N_FLIP + 1);
   for (let i = 0; i < total; i++) t7PairStart[(visited[i] >>> 9) + 1]++;
   for (let i = 0; i < N_TWIST * N_FLIP; i++) t7PairStart[i + 1] += t7PairStart[i];
-  t7Packed = new Uint16Array(total);
+  t7Packed = WASM_VIEWS ? WASM_VIEWS.t7Packed : new Uint16Array(total);
   for (let i = 0; i < total; i++) t7Packed[i] = ((visited[i] & 511) << 3) | visitedDist[i];
 }
 function t7Lookup(twist, flip, slice) {
@@ -1046,6 +1082,10 @@ function initTables() {
   twistMove = buildMoveTable(N_TWIST, setTwist, getTwist, all18);
   flipMove = buildMoveTable(N_FLIP, setFlip, getFlip, all18);
   sliceMove = buildMoveTable(N_SLICE, setSlice, getSlice, all18);
+  // T7 runs first among the large builders: it needs only the three move tables
+  // above, and running it before the other large tables exist keeps the builder
+  // transients from overlapping retained tables (peak-RSS control).
+  buildT7();
   cornerMove2 = buildCornerMove(MOVES2);
   cornerMove18 = buildCornerMove(all18);
   edgeMove2 = buildUdEdgeMove();
@@ -1065,7 +1105,7 @@ function initTables() {
   edge7Dist = bfsEdge7();
   { // Pack the 7-edge table two values per byte (clamped at 15, still admissible) so it
     // stays cache-resident during search.
-    const pk = new Uint8Array((N_EDGE7 + 1) >> 1);
+    const pk = WASM_VIEWS ? WASM_VIEWS.edge7Dist : new Uint8Array((N_EDGE7 + 1) >> 1);
     for (let i = 0; i < N_EDGE7; i++) {
       const v = edge7Dist[i] > 15 ? 15 : edge7Dist[i];
       if (i & 1) pk[i >> 1] |= v << 4; else pk[i >> 1] = v;
@@ -1086,8 +1126,14 @@ function initTables() {
   sliceSortedMove = buildMoveTable(11880, setSliceSorted, getSliceSorted, all18);
   ctD = buildCtD(buildCornerDist2());
   cssD = buildCssD();
-  buildT7();
-  buildPhase2Table();
+  // The JS phase-2 memo and MITM tables (about 220MB of typed arrays) are only built
+  // on the pure-JS path; the WASM path builds the MITM table directly in WASM memory
+  // and starts with a zeroed memo there, keeping peak RSS well under the sandbox cap.
+  if (!WASM_PATH) {
+    memoKeys = new Float64Array(MEMO_CAP);
+    memoVals = new Int8Array(MEMO_CAP);
+    buildPhase2Table();
+  }
 }
 
 // Meet-in-the-middle table for phase 2: every phase-2 state within MITM_R moves of solved,
@@ -1095,9 +1141,11 @@ function initTables() {
 // toward solved. A state absent from the table is more than MITM_R moves away, which also
 // strengthens the heuristic everywhere else.
 const MITM_R = 6;
-const MITM_CAP = 1 << 24;
-const mitmKeys = new Float64Array(MITM_CAP);
-const mitmVals = new Uint8Array(MITM_CAP);
+// JS-path table size (the WASM core has its own). 2^21 slots hold the 883,485
+// MITM states at 42% load; the smaller table keeps the JS fallback's peak RSS
+// inside the sandbox cap. Membership semantics are unchanged.
+const MITM_CAP = 1 << 21;
+let mitmKeys, mitmVals;
 const INV2 = MOVES2.map((m) => MOVES2.indexOf(((m / 3) | 0) * 3 + (2 - (m % 3))));
 const phase2Key = (corner, edge, sp, parity) => ((corner * N_PERM + edge) * N_SPERM + sp) * 2 + parity;
 function mitmSlot(key) {
@@ -1110,6 +1158,8 @@ function mitmLookup(key) {
   return mitmVals[h] === 0 ? -1 : mitmVals[h];
 }
 function buildPhase2Table() {
+  mitmKeys = new Float64Array(MITM_CAP);
+  mitmVals = new Uint8Array(MITM_CAP);
   mitmKeys[mitmSlot(0)] = 0;
   mitmVals[mitmSlot(0)] = 1; // solved
   let frontier = [0];
@@ -1176,9 +1226,11 @@ function nodeBound(twist, flip, slice, corner, parity, e7c, e7r, ss) {
 // meet-in-the-middle table as an exact oracle near solved. Proven failures are memoised by
 // (state, lastFace) in a global table -- phase-2 facts do not depend on the view, so proofs
 // transfer across views and cubes.
-const MEMO_CAP = 1 << 23;
-const memoKeys = new Float64Array(MEMO_CAP);
-const memoVals = new Int8Array(MEMO_CAP);
+// JS-path memo size (the WASM core has its own). A smaller memo only loses some
+// cached proofs; the node budget still caps total work, and probing is
+// deterministic, so reruns stay byte-identical.
+const MEMO_CAP = 1 << 21;
+let memoKeys, memoVals;
 function memoSlot(key) {
   let h = (Math.imul(key % 4294967296, 2654435761) ^ Math.imul(Math.floor(key / 4294967296), 40503)) & (MEMO_CAP - 1);
   while (memoVals[h] !== 0 && memoKeys[h] !== key) h = (h + 1) & (MEMO_CAP - 1);
@@ -1628,12 +1680,14 @@ function unrotateMoves(moves, rot) {
 // module compiled from AssemblyScript; it is a faithful port of the JS implementation
 // above, including exact node counting, so both paths produce identical solutions.
 // Tables built by initTables are copied into WASM linear memory and the JS copies are
-// dropped. If WASM is unavailable the JS path runs unchanged.
-const WASM_LAYOUT = {"twistMove":{"off":4194304,"eb":4,"len":39366},"flipMove":{"off":4351768,"eb":4,"len":36864},"sliceMove":{"off":4499224,"eb":4,"len":8910},"cornerMove18":{"off":4534864,"eb":4,"len":725760},"cornerMove2":{"off":7437904,"eb":4,"len":403200},"edgeMove2":{"off":9050704,"eb":4,"len":403200},"slicePermMove":{"off":10663504,"eb":4,"len":240},"pruneTS":{"off":10664464,"eb":1,"len":1082565},"pruneFS":{"off":11747032,"eb":1,"len":1013760},"pruneCS":{"off":12760792,"eb":1,"len":1935360},"pruneES":{"off":14696152,"eb":1,"len":1935360},"t7PairStart":{"off":16631512,"eb":4,"len":4478977},"t7Packed":{"off":34547424,"eb":2,"len":13209134},"ctD":{"off":60965696,"eb":1,"len":5782428},"canonBlk":{"off":66748128,"eb":4,"len":40320},"canonSi":{"off":66909408,"eb":1,"len":40320},"canonSigMask":{"off":66949728,"eb":1,"len":40320},"twistSym":{"off":66990048,"eb":4,"len":17496},"cssD":{"off":67060032,"eb":1,"len":31410720},"cssBlk":{"off":98470752,"eb":4,"len":40320},"ssSym":{"off":98632032,"eb":4,"len":95040},"edge7Dist":{"off":99012192,"eb":1,"len":1995840},"e7PosTrans":{"off":101008032,"eb":4,"len":14256},"orderTrans7":{"off":101065056,"eb":2,"len":2061360},"e7PermId7":{"off":105187776,"eb":4,"len":14256},"edge7OfEdge":{"off":105244800,"eb":4,"len":40320},"sliceSortedMove":{"off":105406080,"eb":4,"len":213840},"mitmKeys":{"off":106261440,"eb":8,"len":8388608},"mitmVals":{"off":173370304,"eb":1,"len":8388608},"memoKeys":{"off":181758912,"eb":8,"len":8388608},"memoVals":{"off":248867776,"eb":1,"len":8388608},"moveEp":{"off":257256384,"eb":1,"len":216},"next1Cnt":{"off":257256600,"eb":1,"len":8},"next1":{"off":257256608,"eb":1,"len":126},"next2kCnt":{"off":257256736,"eb":1,"len":8},"next2k":{"off":257256744,"eb":1,"len":126},"moves2":{"off":257256872,"eb":1,"len":10},"parityFlip2":{"off":257256888,"eb":1,"len":10},"inMoves2":{"off":257256904,"eb":1,"len":18},"seenKeys":{"off":257256928,"eb":8,"len":4194304},"seenTags":{"off":290811360,"eb":4,"len":4194304},"pendScratch":{"off":307588576,"eb":1,"len":458752},"scratch2":{"off":308047328,"eb":1,"len":4096},"states":{"off":308051424,"stride":524288,"count":128},"total":375160288,"pages":5725};
-const WASM_B64 = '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';
+// dropped. The MITM table is built directly in WASM memory and the JS memo/MITM arrays
+// are never allocated on this path, keeping peak RSS well under the 512MB sandbox cap.
+// If WASM is unavailable the JS path runs unchanged.
+const WASM_LAYOUT = {"twistMove":{"off":4194304,"eb":4,"len":39366},"flipMove":{"off":4351768,"eb":4,"len":36864},"sliceMove":{"off":4499224,"eb":4,"len":8910},"cornerMove18":{"off":4534864,"eb":4,"len":725760},"cornerMove2":{"off":7437904,"eb":4,"len":403200},"edgeMove2":{"off":9050704,"eb":4,"len":403200},"slicePermMove":{"off":10663504,"eb":4,"len":240},"pruneTS":{"off":10664464,"eb":1,"len":1082565},"pruneFS":{"off":11747032,"eb":1,"len":1013760},"pruneCS":{"off":12760792,"eb":1,"len":1935360},"pruneES":{"off":14696152,"eb":1,"len":1935360},"t7PairStart":{"off":16631512,"eb":4,"len":4478977},"t7Packed":{"off":34547424,"eb":2,"len":13209134},"ctD":{"off":60965696,"eb":1,"len":5782428},"canonBlk":{"off":66748128,"eb":4,"len":40320},"canonSi":{"off":66909408,"eb":1,"len":40320},"canonSigMask":{"off":66949728,"eb":1,"len":40320},"twistSym":{"off":66990048,"eb":4,"len":17496},"cssD":{"off":67060032,"eb":1,"len":31410720},"cssBlk":{"off":98470752,"eb":4,"len":40320},"ssSym":{"off":98632032,"eb":4,"len":95040},"edge7Dist":{"off":99012192,"eb":1,"len":1995840},"e7PosTrans":{"off":101008032,"eb":4,"len":14256},"orderTrans7":{"off":101065056,"eb":2,"len":2061360},"e7PermId7":{"off":105187776,"eb":4,"len":14256},"edge7OfEdge":{"off":105244800,"eb":4,"len":40320},"sliceSortedMove":{"off":105406080,"eb":4,"len":213840},"mitmKeys":{"off":106261440,"eb":8,"len":2097152},"mitmVals":{"off":123038656,"eb":1,"len":2097152},"memoKeys":{"off":125135808,"eb":8,"len":2097152},"memoVals":{"off":141913024,"eb":1,"len":2097152},"moveEp":{"off":144010176,"eb":1,"len":216},"next1Cnt":{"off":144010392,"eb":1,"len":8},"next1":{"off":144010400,"eb":1,"len":126},"next2kCnt":{"off":144010528,"eb":1,"len":8},"next2k":{"off":144010536,"eb":1,"len":126},"moves2":{"off":144010664,"eb":1,"len":10},"parityFlip2":{"off":144010680,"eb":1,"len":10},"inMoves2":{"off":144010696,"eb":1,"len":18},"seenKeys":{"off":144010720,"eb":8,"len":1048576},"seenTags":{"off":152399328,"eb":4,"len":1048576},"pendScratch":{"off":156593632,"eb":1,"len":458752},"scratch2":{"off":157052384,"eb":1,"len":4096},"states":{"off":157056480,"stride":147456,"count":128},"total":175930848,"pages":2685};
+const WASM_B64 = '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';
 let wasmCore = null;
 let wasmStateCount = 0;
-function initWasm() {
+function initWasmFirst() {
   try {
     const bytes = Buffer.from(WASM_B64, 'base64');
     const mod = new WebAssembly.Module(bytes);
@@ -1641,34 +1695,92 @@ function initWasm() {
     const mem = inst.exports.memory;
     if (!mem || !inst.exports.runView || !inst.exports.initState) return;
     if (mem.buffer.byteLength < WASM_LAYOUT.total) throw new Error('wasm memory too small');
+    wasmCore = { exports: inst.exports, mem };
+    WASM_PATH = true;
     const buf = mem.buffer;
+    WASM_VIEWS = {
+      ctD: new Uint8Array(buf, WASM_LAYOUT.ctD.off, WASM_LAYOUT.ctD.len),
+      cssD: new Uint8Array(buf, WASM_LAYOUT.cssD.off, WASM_LAYOUT.cssD.len),
+      t7PairStart: new Int32Array(buf, WASM_LAYOUT.t7PairStart.off, WASM_LAYOUT.t7PairStart.len),
+      t7Packed: new Uint16Array(buf, WASM_LAYOUT.t7Packed.off, WASM_LAYOUT.t7Packed.len),
+      edge7Dist: new Uint8Array(buf, WASM_LAYOUT.edge7Dist.off, WASM_LAYOUT.edge7Dist.len),
+    };
+  } catch (e) {
+    wasmCore = null;
+    WASM_PATH = false;
+    WASM_VIEWS = null;
+  }
+}
+function initWasmCopy() {
+  if (!wasmCore) return;
+  try {
+    const buf = wasmCore.mem.buffer;
     const u8 = new Uint8Array(buf);
     const copy = (arr, name) => {
       const L = WASM_LAYOUT[name];
       if (arr.length !== L.len) throw new Error('layout mismatch: ' + name);
       u8.set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength), L.off);
     };
-    copy(twistMove, 'twistMove'); copy(flipMove, 'flipMove'); copy(sliceMove, 'sliceMove');
-    copy(cornerMove18, 'cornerMove18'); copy(cornerMove2, 'cornerMove2'); copy(edgeMove2, 'edgeMove2');
+    // Copy each table and drop its JS reference immediately, so JS and WASM copies
+    // of the large tables never coexist for long (peak-RSS control). Tables built
+    // directly into WASM views (ctD, cssD, t7*, edge7Dist) copy onto themselves.
+    copy(twistMove, 'twistMove'); twistMove = null;
+    copy(flipMove, 'flipMove'); flipMove = null;
+    copy(sliceMove, 'sliceMove'); sliceMove = null;
+    copy(cornerMove18, 'cornerMove18'); cornerMove18 = null;
+    copy(cornerMove2, 'cornerMove2');
+    copy(edgeMove2, 'edgeMove2');
     copy(slicePermMove, 'slicePermMove');
-    copy(pruneTS, 'pruneTS'); copy(pruneFS, 'pruneFS'); copy(pruneCS, 'pruneCS'); copy(pruneES, 'pruneES');
-    copy(t7PairStart, 't7PairStart'); copy(t7Packed, 't7Packed');
-    copy(ctD, 'ctD'); copy(canonBlk, 'canonBlk'); copy(canonSi, 'canonSi'); copy(canonSigMask, 'canonSigMask');
-    copy(twistSym, 'twistSym');
-    copy(cssD, 'cssD'); copy(cssBlk, 'cssBlk'); copy(ssSym, 'ssSym');
-    copy(edge7Dist, 'edge7Dist'); copy(e7PosTrans, 'e7PosTrans'); copy(orderTrans7, 'orderTrans7');
-    copy(e7PermId7, 'e7PermId7'); copy(edge7OfEdge, 'edge7OfEdge'); copy(sliceSortedMove, 'sliceSortedMove');
-    // MITM table: rehash from the JS 2^24 table into the WASM 2^23 table (i64 keys).
-    const mk = new BigInt64Array(buf, WASM_LAYOUT.mitmKeys.off, 8388608);
-    const mv = new Uint8Array(buf, WASM_LAYOUT.mitmVals.off, 8388608);
-    for (let h = 0; h < mitmVals.length; h++) {
-      const v = mitmVals[h];
-      if (v === 0) continue;
-      const key = mitmKeys[h];
-      let s = (Math.imul(key % 4294967296, 2654435761) ^ Math.imul(Math.floor(key / 4294967296), 40503)) & 8388607;
-      while (mv[s] !== 0) s = (s + 1) & 8388607;
-      mv[s] = v;
-      mk[s] = BigInt(key);
+    copy(pruneTS, 'pruneTS'); pruneTS = null;
+    copy(pruneFS, 'pruneFS'); pruneFS = null;
+    copy(pruneCS, 'pruneCS'); pruneCS = null;
+    copy(pruneES, 'pruneES'); pruneES = null;
+    copy(t7PairStart, 't7PairStart'); t7PairStart = null;
+    copy(t7Packed, 't7Packed'); t7Packed = null;
+    copy(ctD, 'ctD'); ctD = null;
+    copy(canonBlk, 'canonBlk'); canonBlk = null;
+    copy(canonSi, 'canonSi'); canonSi = null;
+    copy(canonSigMask, 'canonSigMask'); canonSigMask = null;
+    copy(twistSym, 'twistSym'); twistSym = null;
+    copy(cssD, 'cssD'); cssD = null;
+    copy(cssBlk, 'cssBlk'); cssBlk = null;
+    copy(ssSym, 'ssSym'); ssSym = null;
+    copy(edge7Dist, 'edge7Dist'); edge7Dist = null;
+    copy(e7PosTrans, 'e7PosTrans'); e7PosTrans = null;
+    copy(orderTrans7, 'orderTrans7'); orderTrans7 = null;
+    copy(e7PermId7, 'e7PermId7'); e7PermId7 = null;
+    copy(edge7OfEdge, 'edge7OfEdge'); edge7OfEdge = null;
+    copy(sliceSortedMove, 'sliceSortedMove'); sliceSortedMove = null;
+    // MITM table built directly in WASM memory (same BFS as buildPhase2Table).
+    const mk = new BigInt64Array(buf, WASM_LAYOUT.mitmKeys.off, WASM_LAYOUT.mitmKeys.len);
+    const mv = new Uint8Array(buf, WASM_LAYOUT.mitmVals.off, WASM_LAYOUT.mitmVals.len);
+    const MMASK = WASM_LAYOUT.mitmKeys.len - 1;
+    const mslot = (key) => {
+      let h = (Math.imul(key % 4294967296, 2654435761) ^ Math.imul(Math.floor(key / 4294967296), 40503)) & MMASK;
+      while (mv[h] !== 0 && mk[h] !== BigInt(key)) h = (h + 1) & MMASK;
+      return h;
+    };
+    mk[mslot(0)] = 0n;
+    mv[mslot(0)] = 1; // solved
+    let frontier = [0];
+    for (let d = 0; d < MITM_R; d++) {
+      const next = [];
+      for (const key of frontier) {
+        const parity = key % 2;
+        const sp = Math.floor(key / 2) % N_SPERM;
+        const edge = Math.floor(key / (2 * N_SPERM)) % N_PERM;
+        const corner = Math.floor(key / (2 * N_SPERM * N_PERM));
+        for (let k = 0; k < 10; k++) {
+          const nkey = phase2Key(cornerMove2[corner * 10 + k], edgeMove2[edge * 10 + k], slicePermMove[sp * 10 + k], parity ^ PARITY_FLIP2[k]);
+          const h = mslot(nkey);
+          if (mv[h] === 0) {
+            mk[h] = BigInt(nkey);
+            mv[h] = (d + 1) * 16 + INV2[k] + 1;
+            next.push(nkey);
+          }
+        }
+      }
+      frontier = next;
     }
     const mep = new Uint8Array(buf, WASM_LAYOUT.moveEp.off, 216);
     for (let m = 0; m < 18; m++) for (let i = 0; i < 12; i++) mep[m * 12 + i] = MOVE_CUBIE[m].ep[i];
@@ -1682,7 +1794,6 @@ function initWasm() {
     u8.set(MOVES2, WASM_LAYOUT.moves2.off);
     u8.set(PARITY_FLIP2, WASM_LAYOUT.parityFlip2.off);
     u8.set(IN_MOVES2, WASM_LAYOUT.inMoves2.off);
-    wasmCore = { exports: inst.exports, mem };
     // Free the JS table copies; the search now runs entirely in WASM memory.
     twistMove = flipMove = sliceMove = cornerMove18 = cornerMove2 = edgeMove2 = slicePermMove = null;
     pruneTS = pruneFS = pruneCS = pruneES = null;
@@ -1691,7 +1802,11 @@ function initWasm() {
     cssD = cssBlk = ssSym = null;
     edge7Dist = e7PosTrans = orderTrans7 = e7PermId7 = edge7OfEdge = sliceSortedMove = null;
   } catch (e) {
+    // Fall back to the JS path: rebuild every table the JS search needs.
     wasmCore = null;
+    WASM_PATH = false;
+    WASM_VIEWS = null;
+    initTables();
   }
 }
 function syncSt(st) {
@@ -1752,7 +1867,9 @@ function solveSet(cubes) {
     cst.moves = mapped;
     cst.best = mapped.length;
   };
-  let pool = TOTAL_BUDGET;
+  // The WASM core runs the full node budget; the pure-JS fallback is slower per
+  // node, so it keeps the smaller budget that fits the 60s wall in JS.
+  let pool = WASM_PATH ? TOTAL_BUDGET : 80000000;
   const runPair = (cst, view, slice, firstOnly) => {
     if (cst.best < view.st.best) view.st.best = cst.best;
     const before = view.st.spent;
@@ -1844,8 +1961,9 @@ function solveSet(cubes) {
 function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  initWasmFirst();
   initTables();
-  initWasm();
+  initWasmCopy();
   const ids = readdirSync(I).sort();
   const cubes = ids.map((id) => {
     const c = cubieFromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
