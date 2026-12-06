@@ -542,7 +542,7 @@ function buildCornerDist2() {
 // axis (they conjugate phase-2 moves to phase-2 moves, so source costs are preserved).
 // The table is built over symmetry classes: a state is stored at its canonical
 // representative, the minimum (corner * 2187 + twist) over its eight images.
-let cornerSym, twistSym;
+let cornerSym, twistSym, symMats;
 function buildSymTables() {
   const mul = (A, B) => A.map((row) => [0, 1, 2].map((j) => row[0] * B[0][j] + row[1] * B[1][j] + row[2] * B[2][j]));
   const gens = [
@@ -560,6 +560,7 @@ function buildSymTables() {
   }
   cornerSym = new Int32Array(8 * N_PERM);
   twistSym = new Int32Array(8 * N_TWIST);
+  symMats = mats;
   const solved = cubieToFacelets(solvedCubie());
   const cpAll = new Int8Array(N_PERM * 8);
   for (let c = 0; c < N_PERM; c++) {
@@ -772,6 +773,182 @@ function buildCtD(cornerDist2) {
   }
   return dist;
 }
+// (corner, sliceSorted) D-projection: dist[(c, ss)] is the minimum, over G1 states g, of
+// (moves from (c, ss) to (corner(g), sliceSorted(g)) in this projection) + (phase-2
+// corner x slicePerm distance of g). SliceSorted carries both the slice-edge positions
+// (phase 1) and their order (phase 2), so this bound captures the corner/slice interplay
+// that ctD (corner x twist) misses; measured on the search frontier it raises the bound
+// on about 13% of children, concentrated at batch depths 10+. Same UD-axis symmetry
+// quotient and canonical-corner blocking as ctD. Expansion stops after level 7 (states
+// of distance at most 8 are set exactly); remaining sources are injected at their exact
+// cost and every still-unreached state has distance at least 9, so filling 9 is
+// admissible (only 551 states have true distance 10).
+let cssD, cssBlk, ssSym;
+function buildCssD() {
+  const Nx = 11880, WORDS = 372;
+  const solved = cubieToFacelets(solvedCubie());
+  ssSym = new Int32Array(8 * Nx);
+  const base = solvedCubie();
+  symMats.forEach((M, si) => {
+    const rot = buildRotation(M);
+    const sig = solvedCubie();
+    for (let j = 0; j < 8; j++) {
+      let ori = 0;
+      while (ori < 3 && solved[rot.perm[CORNER_FACELET[j][ori]]] !== 'U' && solved[rot.perm[CORNER_FACELET[j][ori]]] !== 'D') ori++;
+      const col0 = solved[rot.perm[CORNER_FACELET[j][ori]]];
+      const col1 = solved[rot.perm[CORNER_FACELET[j][(ori + 1) % 3]]];
+      const col2 = solved[rot.perm[CORNER_FACELET[j][(ori + 2) % 3]]];
+      sig.cp[j] = CORNER_COLOR.findIndex((cc) => cc[0] === col0 && cc[1] === col1 && cc[2] === col2);
+      sig.co[j] = ori;
+    }
+    for (let j = 0; j < 12; j++) {
+      const a = solved[rot.perm[EDGE_FACELET[j][0]]];
+      const b = solved[rot.perm[EDGE_FACELET[j][1]]];
+      let e = EDGE_COLOR.findIndex((ec) => ec[0] === a && ec[1] === b);
+      let o = 0;
+      if (e < 0) { e = EDGE_COLOR.findIndex((ec) => ec[0] === b && ec[1] === a); o = 1; }
+      sig.ep[j] = e;
+      sig.eo[j] = o;
+    }
+    const sigInv = inverseCubie(sig);
+    for (let x = 0; x < Nx; x++) {
+      const c = cloneCubie(base);
+      setSliceSorted(c, x);
+      const t = cloneCubie(sigInv);
+      multiplyInto(t, c);
+      multiplyInto(t, sig);
+      ssSym[si * Nx + x] = getSliceSorted(t);
+    }
+  });
+  const blkOf = new Int32Array(N_PERM).fill(-1);
+  cssBlk = new Int32Array(N_PERM);
+  const blkCorner = [];
+  let nBlk = 0;
+  for (let c = 0; c < N_PERM; c++) {
+    const cc = canonC[c];
+    if (blkOf[cc] < 0) { blkOf[cc] = nBlk++; blkCorner.push(cc); }
+    cssBlk[c] = blkOf[cc] * Nx;
+  }
+  const canonXv = (c, x) => {
+    let mask = canonSigMask[c];
+    let xv = Nx;
+    while (mask !== 0) {
+      const si = 31 - Math.clz32(mask & -mask);
+      const v = ssSym[si * Nx + x];
+      if (v < xv) xv = v;
+      mask &= mask - 1;
+    }
+    return xv;
+  };
+  const dist = new Uint8Array(nBlk * Nx).fill(255);
+  const srcByCost = [];
+  for (let c = 0; c < N_PERM; c++) {
+    for (let x = Nx - 24; x < Nx; x++) {
+      const cost = Math.min(pruneCS[(c * 24 + (x % 24)) * 2], pruneCS[(c * 24 + (x % 24)) * 2 + 1]);
+      (srcByCost[cost] ??= []).push(cssBlk[c] + canonXv(c, x));
+    }
+  }
+  let cur = new Uint32Array(nBlk * WORDS), next = new Uint32Array(nBlk * WORDS);
+  let curList = new Int32Array(nBlk), nextList = new Int32Array(nBlk);
+  let actC = new Uint8Array(nBlk), actN = new Uint8Array(nBlk);
+  const xlist = new Int32Array(Nx);
+  let curN = 0;
+  for (let d = 0; d <= 7; d++) {
+    const srcs = srcByCost[d];
+    if (srcs) for (const idx of srcs) {
+      if (dist[idx] === 255) {
+        dist[idx] = d;
+        const b = (idx / Nx) | 0, xv = idx - b * Nx;
+        cur[b * WORDS + (xv >> 5)] |= 1 << (xv & 31);
+        if (!actC[b]) { actC[b] = 1; curList[curN++] = b; }
+      }
+    }
+    let nextN = 0;
+    const d1 = d + 1;
+    for (let li = 0; li < curN; li++) {
+      const b = curList[li];
+      const cc = blkCorner[b];
+      const wBase = b * WORDS;
+      let tn = 0;
+      for (let w = 0; w < WORDS; w++) {
+        let word = cur[wBase + w];
+        while (word !== 0) {
+          const bit = word & -word;
+          xlist[tn++] = (w << 5) + (31 - Math.clz32(bit));
+          word ^= bit;
+        }
+      }
+      const cBase = cc * 18;
+      for (let m = 0; m < 18; m++) {
+        const nc = cornerMove18[cBase + m];
+        const nb = cssBlk[nc] / Nx;
+        const nwBase = nb * WORDS;
+        const sBase = cssBlk[nc];
+        const si0 = canonSi[nc];
+        if (si0 >= 0) {
+          const tsBase = si0 * Nx;
+          for (let i = 0; i < tn; i++) {
+            const xv = ssSym[tsBase + sliceSortedMove[xlist[i] * 18 + m]];
+            const idx = sBase + xv;
+            if (dist[idx] === 255) {
+              dist[idx] = d1;
+              next[nwBase + (xv >> 5)] |= 1 << (xv & 31);
+              if (!actN[nb]) { actN[nb] = 1; nextList[nextN++] = nb; }
+            }
+          }
+        } else {
+          const mask0 = canonSigMask[nc];
+          for (let i = 0; i < tn; i++) {
+            const nx = sliceSortedMove[xlist[i] * 18 + m];
+            let mask = mask0;
+            let xv = Nx;
+            while (mask !== 0) {
+              const si = 31 - Math.clz32(mask & -mask);
+              const v = ssSym[si * Nx + nx];
+              if (v < xv) xv = v;
+              mask &= mask - 1;
+            }
+            const idx = sBase + xv;
+            if (dist[idx] === 255) {
+              dist[idx] = d1;
+              next[nwBase + (xv >> 5)] |= 1 << (xv & 31);
+              if (!actN[nb]) { actN[nb] = 1; nextList[nextN++] = nb; }
+            }
+          }
+        }
+      }
+    }
+    const tmp = cur; cur = next; next = tmp;
+    next.fill(0);
+    const tl = curList; curList = nextList; nextList = tl;
+    curN = nextN;
+    const ta = actC; actC = actN; actN = ta;
+    actN.fill(0);
+  }
+  for (let d = 8; d < srcByCost.length; d++) {
+    const srcs = srcByCost[d];
+    if (srcs) for (const idx of srcs) if (dist[idx] === 255) dist[idx] = d;
+  }
+  const pk = new Uint8Array((dist.length + 1) >> 1);
+  for (let i = 0; i < dist.length; i++) {
+    const v = dist[i] === 255 ? 9 : dist[i];
+    if (i & 1) pk[i >> 1] |= v << 4; else pk[i >> 1] = v;
+  }
+  return pk;
+}
+function cssDAt(c, x) {
+  let mask = canonSigMask[c];
+  let xv = 11880;
+  while (mask !== 0) {
+    const si = 31 - Math.clz32(mask & -mask);
+    const v = ssSym[si * 11880 + x];
+    if (v < xv) xv = v;
+    mask &= mask - 1;
+  }
+  const idx = cssBlk[c] + xv;
+  const b = cssD[idx >> 1];
+  return (idx & 1) ? b >> 4 : b & 15;
+}
 // Exact phase-1 distances up to 7 in (twist, flip, slice) space, built by sort-based BFS
 // levels and stored two-level: pairStart[twist * 2048 + flip] indexes (slice, dist) lists.
 // A state absent from the table has exact distance at least 8, which sharpens the pairwise
@@ -908,6 +1085,7 @@ function initTables() {
   }
   sliceSortedMove = buildMoveTable(11880, setSliceSorted, getSliceSorted, all18);
   ctD = buildCtD(buildCornerDist2());
+  cssD = buildCssD();
   buildT7();
   buildPhase2Table();
 }
@@ -986,7 +1164,7 @@ function h1eff(twist, flip, slice) {
 // Admissible bound on the moves still needed from a phase-1 node: the strongest of the
 // exact phase-1 distance, the corner x twist projection with phase-2 source costs, the
 // corner x slice projection, and the 7-edge projection.
-function nodeBound(twist, flip, slice, corner, parity, e7c, e7r) {
+function nodeBound(twist, flip, slice, corner, parity, e7c, e7r, ss) {
   return Math.max(
     h1eff(twist, flip, slice),
     ctDAt(canonCT(corner, twist)),
@@ -1119,7 +1297,7 @@ function drainPending(st) {
 // typed arrays indexed by depth, so a run can stop at any slice boundary and resume exactly
 // where it left off -- the budget ladder never redoes shallow work.
 const MAXD = 28;
-function makeViewState(cubie) {
+function makeViewStateJS(cubie) {
   const twist0 = getTwist(cubie), flip0 = getFlip(cubie), slice0 = getSlice(cubie);
   const corner0 = getCornerPerm(cubie), parity0 = cornerParity(cubie);
   const e70 = getEdge7(cubie);
@@ -1145,7 +1323,7 @@ function makeViewState(cubie) {
     cSs: new Int32Array(MAXD * 18), cIdx: new Int8Array(MAXD * 18),
     cH1: new Int8Array(MAXD * 18), cBnd: new Int8Array(MAXD * 18),
   };
-  st.lb = nodeBound(twist0, flip0, slice0, corner0, parity0, st.e7c0, st.e7r0);
+  st.lb = nodeBound(twist0, flip0, slice0, corner0, parity0, st.e7c0, st.e7r0, st.ss0);
   st.targetF = st.lb;
   st.cap = st.lb + 1;
   st.d1 = st.d1min;
@@ -1167,6 +1345,7 @@ function genChildren(st, depth) {
   const tPS = t7PairStart, tPk = t7Packed;
   const cMask = canonSigMask, cBlk = canonBlk, cSi = canonSi, tSym = twistSym, ct = ctD;
   const ePT = e7PosTrans, oT7 = orderTrans7, ePI = e7PermId7, e7D = edge7Dist, sSM = sliceSortedMove;
+  const ssS = ssSym, cssT = cssD, cssB = cssBlk;
   const nPerms7 = e7NPerms7;
   const cMove = st.cMove, cTwist = st.cTwist, cSlice = st.cSlice, cFlip = st.cFlip;
   const cCorner = st.cCorner, cParity = st.cParity, cE7c = st.cE7c, cE7r = st.cE7r;
@@ -1180,6 +1359,11 @@ function genChildren(st, depth) {
     const ns = sM[sl18 + m];
     const nf = fM[fl18 + m];
     if (nr === 0 && (nt !== 0 || nf !== 0 || ns !== 0)) continue;
+    // Cheap 2D bounds first: they prune many late-batch children for two cache-resident
+    // lookups, sparing the T7 binary search. Survivors still get the exact T7 value.
+    let h1cheap = pTS[nt * N_SLICE + ns];
+    const b2c = pFS[nf * N_SLICE + ns]; if (b2c > h1cheap) h1cheap = b2c;
+    if (h1cheap > nr) continue;
     const p = nt * N_FLIP + nf;
     let lo = tPS[p], hi = tPS[p + 1] - 1, ex = -1;
     while (lo <= hi) {
@@ -1194,14 +1378,10 @@ function genChildren(st, depth) {
     } else if (ex >= 0) h1e = ex;
     else {
       if (nr < 8) continue; // absence from T7 proves phase-1 distance at least 8
-      h1e = pTS[nt * N_SLICE + ns];
-      const b2 = pFS[nf * N_SLICE + ns]; if (b2 > h1e) h1e = b2;
-      if (h1e < 8) h1e = 8;
+      h1e = h1cheap < 8 ? 8 : h1cheap;
     }
     if (h1e > nr) continue;
     const nc = cM[co18 + m];
-    const nc7 = ePT[e7c18 + m];
-    const nr7 = oT7[e7rBase + ePI[e7c18 + m]];
     const si0 = cSi[nc];
     let tv;
     if (si0 >= 0) tv = tSym[si0 * N_TWIST + nt];
@@ -1216,13 +1396,38 @@ function genChildren(st, depth) {
       }
     }
     const ci2 = cBlk[nc] + tv; const cb = ct[ci2 >> 1]; let bnd = (ci2 & 1) ? cb >> 4 : cb & 15;
-    const ei = nc7 * 5040 + nr7; const eb = e7D[ei >> 1]; const e7b = (ei & 1) ? eb >> 4 : eb & 15; if (e7b > bnd) bnd = e7b;
     if (h1e > bnd) bnd = h1e;
     if (nd + bnd >= best) continue;
+    const nc7 = ePT[e7c18 + m];
+    const nr7 = oT7[e7rBase + ePI[e7c18 + m]];
+    const ei = nc7 * 5040 + nr7; const eb = e7D[ei >> 1]; const e7b = (ei & 1) ? eb >> 4 : eb & 15; if (e7b > bnd) bnd = e7b;
+    const nss = sSM[ss18 + m];
+    if (nd + bnd >= best) continue;
+    // cssD prunes only; it stays out of the ordering key so the exploration order (and
+    // therefore the incumbent trajectory) matches the ctD/e7-only search, while children
+    // whose corner x sliceSorted cost already reaches the incumbent are cut. Lookups are
+    // skipped where they cannot prune: shallow nodes (no prunes observed at depth <= 6)
+    // and bnd >= 13 (cssD never exceeds the largest source cost).
+    if (nd > 6 && bnd < 13) {
+      let xv;
+      if (si0 >= 0) xv = ssS[si0 * 11880 + nss];
+      else {
+        let mask = cMask[nc];
+        xv = 11880;
+        while (mask !== 0) {
+          const si = 31 - Math.clz32(mask & -mask);
+          const v = ssS[si * 11880 + nss];
+          if (v < xv) xv = v;
+          mask &= mask - 1;
+        }
+      }
+      const cidx = cssB[nc] + xv; const cbyte = cssT[cidx >> 1]; const cssb = (cidx & 1) ? cbyte >> 4 : cbyte & 15;
+      if (nd + cssb >= best) continue;
+    }
     const i = base + n;
     cMove[i] = m; cTwist[i] = nt; cSlice[i] = ns; cFlip[i] = nf;
     cCorner[i] = nc; cParity[i] = parity ^ (m % 3 === 1 ? 0 : 1); cE7c[i] = nc7; cE7r[i] = nr7;
-    cSs[i] = sSM[ss18 + m];
+    cSs[i] = nss;
     cH1[i] = h1e; cBnd[i] = bnd;
     cIdx[i] = n;
     n++;
@@ -1257,7 +1462,7 @@ function replayEdge(st, depth) {
   }
   return permRank(src.subarray(0, 8));
 }
-function runView(st, sliceCap, firstOnly) {
+function runViewJS(st, sliceCap, firstOnly) {
   st.spentLimit = st.spent + sliceCap;
   st.aborted = false;
   if (!firstOnly && st.best <= st.targetF) { st.done = true; return; }
@@ -1407,16 +1612,125 @@ function unrotateMoves(moves, rot) {
 
 // ------------------------------------------------------------------ driver
 
+
+// ------------------------------------------------------------------ WASM search core
+// The phase-1/phase-2 search (runView, genChildren, dfs2bb) also exists as a WebAssembly
+// module compiled from AssemblyScript; it is a faithful port of the JS implementation
+// above, including exact node counting, so both paths produce identical solutions.
+// Tables built by initTables are copied into WASM linear memory and the JS copies are
+// dropped. If WASM is unavailable the JS path runs unchanged.
+const WASM_LAYOUT = {"twistMove":{"off":4194304,"eb":4,"len":39366},"flipMove":{"off":4351768,"eb":4,"len":36864},"sliceMove":{"off":4499224,"eb":4,"len":8910},"cornerMove18":{"off":4534864,"eb":4,"len":725760},"cornerMove2":{"off":7437904,"eb":4,"len":403200},"edgeMove2":{"off":9050704,"eb":4,"len":403200},"slicePermMove":{"off":10663504,"eb":4,"len":240},"pruneTS":{"off":10664464,"eb":1,"len":1082565},"pruneFS":{"off":11747032,"eb":1,"len":1013760},"pruneCS":{"off":12760792,"eb":1,"len":1935360},"pruneES":{"off":14696152,"eb":1,"len":1935360},"t7PairStart":{"off":16631512,"eb":4,"len":4478977},"t7Packed":{"off":34547424,"eb":2,"len":13209134},"ctD":{"off":60965696,"eb":1,"len":5782428},"canonBlk":{"off":66748128,"eb":4,"len":40320},"canonSi":{"off":66909408,"eb":1,"len":40320},"canonSigMask":{"off":66949728,"eb":1,"len":40320},"twistSym":{"off":66990048,"eb":4,"len":17496},"cssD":{"off":67060032,"eb":1,"len":31410720},"cssBlk":{"off":98470752,"eb":4,"len":40320},"ssSym":{"off":98632032,"eb":4,"len":95040},"edge7Dist":{"off":99012192,"eb":1,"len":1995840},"e7PosTrans":{"off":101008032,"eb":4,"len":14256},"orderTrans7":{"off":101065056,"eb":2,"len":2061360},"e7PermId7":{"off":105187776,"eb":4,"len":14256},"edge7OfEdge":{"off":105244800,"eb":4,"len":40320},"sliceSortedMove":{"off":105406080,"eb":4,"len":213840},"mitmKeys":{"off":106261440,"eb":8,"len":8388608},"mitmVals":{"off":173370304,"eb":1,"len":8388608},"memoKeys":{"off":181758912,"eb":8,"len":8388608},"memoVals":{"off":248867776,"eb":1,"len":8388608},"moveEp":{"off":257256384,"eb":1,"len":216},"next1Cnt":{"off":257256600,"eb":1,"len":8},"next1":{"off":257256608,"eb":1,"len":126},"next2kCnt":{"off":257256736,"eb":1,"len":8},"next2k":{"off":257256744,"eb":1,"len":126},"moves2":{"off":257256872,"eb":1,"len":10},"parityFlip2":{"off":257256888,"eb":1,"len":10},"inMoves2":{"off":257256904,"eb":1,"len":18},"seenKeys":{"off":257256928,"eb":8,"len":4194304},"seenTags":{"off":290811360,"eb":4,"len":4194304},"pendScratch":{"off":307588576,"eb":1,"len":458752},"scratch2":{"off":308047328,"eb":1,"len":4096},"states":{"off":308051424,"stride":524288,"count":64},"total":341605856,"pages":5213};
+const WASM_B64 = 'AGFzbQEAAAABQghgAn9/AGAJf39/f39/f39/AGAGf39/f39/AX9gCH9/f39/f39/AX9gA39/fwF/YAJ/fwF/YAR/f39/AGADf39/AAINAQNlbnYFYWJvcnQABgMJCAEAAAIDBAUHBQYBAYAqgDAHIAMJaW5pdFN0YXRlAAEHcnVuVmlldwAIBm1lbW9yeQIADAEGCpE6COYEAQR/IABBE3RB4PvxkgFqIgkgATYCACAJIAM2AgQgCSACNgIIIAkgBDYCDCAJIAU2AhAgCSAGNgIUIAkgBzYCGCAJIAg2AhwgAUHvA2wgA2pBkPSKBWotAAAiACACQe8DbCADakHY/cwFai0AACIFIAAgBUobIQoCfyABIgVBC3QgAmpBAnQiAEHYjfcHaigCACEIIABB3I33B2ooAgBBAWshAANAIAAgCE4EQCAAIAhqQQF1IgtBAXRB4M28EGovAQAiDEEDdiIBIANGBEAgDEEHcQwDCyABIANIBEAgC0EBaiEIBSALQQFrIQALDAELC0F/CyIAQQBIBH9BCCAFQe8DbCADakGQ9IoFai0AACIAIAJB7wNsIANqQdj9zAVqLQAAIgEgACABShsiACAAQQhMGwUgAAshAiAEQeCk9h9qLQAAIQhBixEhAQNAIAgEQCAIQQAgCGtxZ0H1bmwgBWpBAnRBtKaJIGooAgAiACABSARAIAAhAQsgCCAIQQFrcSEIDAELCyAGQbAnbCAHaiIAQQF1QeCcmy9qLQAAIgNBBHYgA0EPcSAAQQFxGyIDIAIgASAEQQJ0QeD96R9qKAIAaiIAQQF1QcCGiR1qLQAAIgFBBHYgAUEPcSAAQQFxGyIATgRAIAIhAAsgAEwEQCAAIQMLIAkgCjYCICAJIAM2AiQgCUEZNgIoIAkgAzYCLCAJIANBAWo2AjAgCUEANgI0IAlBADYCOCAJQQA2AjwgCUFAayAKNgIAIAlBfzYCRCAJQQA2AkggCUEANgJMIAlBwD42AlAgCUEANgJUIAlBADYCWAvcDAEdfyABQQJ0IgIgAEHgAWpqKAIAIQkgAEHQAmogAmooAgAhCCAAQcADaiACaigCACEHIABBsARqIAJqKAIAIQYgASAAQfAHamotAAAhEyAAQaAFaiACaigCACEFIABBkAZqIAJqKAIAIQQgAEGAB2ogAmooAgAhAyAAIAEgAEGMCGpqLQAAIhRBmNnV+gBqLQAAIhUgACgCNGoiAjYCNCACIAAoAjhKBEAgAEEBNgI8DwsgAUEBaiEPIAEgAEGoCGpqLQAAQQFrIQ4gACgCMCEQIAFBEmwhDCAJQRJsIRYgCEESbCEXIAdBEmwhGCAGQRJsIRkgBUESbCEaIANBEmwhGyAEQZkDbCEcA0AgESAVSARAIBYgFEESbCARakGg2dX6AGotAAAiHWpBAnRBgICAAmooAgAhHgJAQQBBASAXIB1qQQJ0QZjOkgJqKAIAIgtBASAYIB1qQQJ0QZjOiQJqKAIAIhIgHhsbIA4bDQAgHkHvA2wgC2pBkPSKBWotAAAiAyASQe8DbCALakHY/cwFai0AACICTgRAIAMhAgsgAiAOSg0AIB5BC3QgEmpBAnQiBEHYjfcHaigCACEDIARB3I33B2ooAgBBAWshB0F/IQkDQCADIAdMBEACQCADIAdqQQF1IgZBAXRB4M28EGovAQAiBUEDdiIEIAtGBEAgBUEHcSEJDAELIAQgC0gEQCAGQQFqIQMFIAZBAWshBwsMAgsLCyAOIA4EfyAJQQBIBH8gDkEISA0CQQggAiACQQhIGwUgCQsFQQALIgVIDQAgGSAdakECdEHQ5JQCaigCACIKQeDp8x9qLAAAIglBAE4EQCAJQYsRbCAeakECdEHg3/gfaigCACEDBSAKQeCk9h9qLQAAIQdBixEhAwNAIAcEQCAHQQAgB2txZ0H1bmwgHmpBAnRBtKaJIGooAgAiAiADSARAIAIhAwsgByAHQQFrcSEHDAELCwsgBSADIApBAnRB4P3pH2ooAgBqIgNBAXVBwIaJHWotAAAiAkEEdiACQQ9xIANBAXEbIgJKBEAgBSECCyACIA9qIBBODQAgGyAdakECdEGAvaEyaigCACEIIAIgHCAaIB1qQQJ0IgNBwJOUMmooAgBqQQF0QeDCmDBqLwEAIgcgA0GghZUwaigCACIGQbAnbGoiBEEBdUHgnJsvai0AACIDQQR2IANBD3EgBEEBcRsiBE4EQCACIQQLIAQgD2ogEE4NACAEQQ1IIA9BBkpxBEAgCUEATgRAIAlB6NwAbCAIakECdEHggoQvaigCACEDBSAKQeCk9h9qLQAAIQlB6NwAIQMDQCAJBEAgCUEAIAlrcWdBmKN/bCAIakECdEHA990vaigCACICIANIBEAgAiEDCyAJIAlBAWtxIQkMAQsLCyADIApBAnRB4Jb6LmooAgBqIgNBAXVBwIL9H2otAAAiAkEEdiACQQ9xIANBAXEbIA9qIBBODQELIAwgDWoiAyAAQaD3AGpqIB06AAAgA0ECdCICIABBgAlqaiAeNgIAIABB4BhqIAJqIAs2AgAgAEHAKGogAmogEjYCACAAQaA4aiACaiAKNgIAIAMgAEGY+wBqaiATIB1BA3BBAUdzOgAAIABBgMgAaiACaiAGNgIAIABB4NcAaiACaiAHNgIAIABBwOcAaiACaiAINgIAIAMgAEGIgwFqaiAFOgAAIAMgAEGAhwFqaiAEOgAAIAMgAEGQ/wBqaiANOgAAIA1BAWohDQsgEUEBaiERDAELC0EBIQkDQCAJIA1IBEAgAEGQ/wBqIAkgDGpqLQAAIgggDGoiAiAAQYiDAWpqLQAAIQcgAEGAhwFqIAJqLQAAIQYgAEGg9wBqIAJqLQAAIQUgCUEBayEDA0AgA0EATgRAIABBiIMBaiAAQZD/AGogAyAMamotAAAiBCAMamotAAAiAiAHSAR/QQEFIAIgB0YEfyAGIABBgIcBaiAEIAxqai0AAEoEf0EBBSAGIAQgDGoiAiAAQYCHAWpqLQAARgR/IAUgAEGg9wBqIAJqLQAASgVBAAsLBUEACwtFBEAgACADIAxqakGR/wBqIAQ6AAAgA0EBayEDDAILCwsgACADIAxqakGR/wBqIAg6AAAgCUEBaiEJDAELCyABIABB4AhqaiANOgAAIAEgAEHECGpqQQA6AAALtwUBDn8gAEGAjAFqIQhBASEJA0AgASAJSgRAQQAhAANAIAAgAUgEQCAAIAlBAXRqIgIgASABIAJKGyEMIAkgACICaiIDIAEgASADShsiDyEHIAIhAwNAIAcgDEggAiAPSHEEQCAIIAdBOGxqIgYoAgAiBSAGKAIEaiINIAggAkE4bGoiCygCACIEIAsoAgRqIg5IIQoCQCANIA5HDQAgBCAFRwRAIAQgBUohCgwBCyAGKAIIIgUgCygCCCIERwRAIAQgBUohCgwBCyAGKAIMIgUgCygCDCIERwRAIAQgBUohCgwBCyAGKAIQIAsoAhBIIQoLIAoEQCADQThsQeDb1ZIBaiEFIAggB0E4bGohBEEAIQYDQCAGQThJBEAgBSAGaiAEIAZqKQMANwMAIAZBCGohBgwBCwsgB0EBaiEHBSADQThsQeDb1ZIBaiEFIAggAkE4bGohBEEAIQYDQCAGQThJBEAgBSAGaiAEIAZqKQMANwMAIAZBCGohBgwBCwsgAkEBaiECCyADQQFqIQMMAQsLA0AgAiAPSARAIANBOGxB4NvVkgFqIQUgCCACQThsaiEEQQAhBgNAIAZBOEkEQCAFIAZqIAQgBmopAwA3AwAgBkEIaiEGDAELCyACQQFqIQIgA0EBaiEDDAELCwNAIAcgDEgEQCADQThsQeDb1ZIBaiEFIAggB0E4bGohBEEAIQIDQCACQThJBEAgAiAFaiACIARqKQMANwMAIAJBCGohAgwBCwsgB0EBaiEHIANBAWohAwwBCwsgACEDA0AgAyAMSARAIANBOGwiAiAIaiEFIAJB4NvVkgFqIQRBACECA0AgAkE4SQRAIAIgBWogAiAEaikDADcDACACQQhqIQIMAQsLIANBAWohAwwBCwsgACAJQQF0aiEADAELCyAJQQF0IQkMAQsLC7MFAQx/IAVBoNrV+gBqLQAAIQkgAEEKbCEIA0AgBiAJSARAIAVBEmwgBmpBqNrV+gBqLQAAIgogAUEKbGpBAnRB0PzFA2ooAgAiC0EYbCADQQpsIApqQQJ0QdDsigVqKAIAIgxqQQF0IAQgCkG429X6AGotAABzIg1qQdjtigZqLQAAIg4gAkEKbCAKakECdEHQtKgEaigCACIAQRhsIAxqQQF0IA1qQdj9gAdqLQAAIg8gDiAPShshDiAHIAhqIhFBoNzxkgFqIABBAnRBgNGXMmooAgAiD0EBdUHgnJsvai0AACIQQQR2IBBBD3EgD0EBcRsiDyAOIA4gD0gbOgAAIBFB4N7xkgFqIApBqNvV+gBqLQAAOgAAIBFBAnQiCkGg4fGSAWogCzYCACAKQaDr8ZIBaiAANgIAIBFBoPXxkgFqIAw6AAAgEUHg9/GSAWogDToAACAHQQFqIQcgBkEBaiEGDAELC0EBIQEDQCABIAdIBEAgASEAA0AgAEEASgRAIAAgCGoiAkGg3PGSAWoiAy0AACIEIAJBn9zxkgFqIgUtAAAiBkYgAkHg3vGSAWoiCS0AACIKIAJB397xkgFqIgstAAAiDEhxIAQgBkhyBEAgAyAGOgAAIAUgBDoAACAJIAw6AAAgCyAKOgAAIAJBAnQiA0Gg4fGSAWoiBCgCACEFIAQgA0Gc4fGSAWoiBCgCADYCACAEIAU2AgAgA0Gg6/GSAWoiBCgCACEFIAQgA0Gc6/GSAWoiAygCADYCACADIAU2AgAgAkGg9fGSAWoiAy0AACEEIAMgAkGf9fGSAWoiAy0AADoAACADIAQ6AAAgAkHg9/GSAWoiAy0AACEEIAMgAkHf9/GSAWoiAi0AADoAACACIAQ6AAAgAEEBayEADAILCwsgAUEBaiEBDAELCyAHC8wHAgN/AX4gACAAKAI0QQFqIgg2AjQgCCAAKAI4SgRAIABBATYCPEF/DwsgBqwgBawgBKwgA6xCgLsCfnxCGH58QgGGfCILp0Gx893xeWwgC0Igh6dBt7wCbHNB////A3EhCQNAAkBBfyEIIAlBwNfV0gBqLQAAIgpFDQAgCiEIIAlBA3RBwNfVMmopAwAgC1ENACAJQQFqQf///wNxIQkMAQsLIAgiCUEBRgRAIAEPCyAJQQBKBEAgCUEEdSACSgRAQX8PCwNAIAlBAUcEQCABQeDb8ZIBaiAJQQ9xQQFrIgBBqNvV+gBqLQAAOgAAIAFBAWohASAGIABBuNvV+gBqLQAAcyIGrCAFQQpsIABqQQJ0QdDsigVqKAIAIgWsIARBCmwgAGpBAnRB0LSoBGooAgAiBKwgA0EKbCAAakECdEHQ/MUDaigCACIDrEKAuwJ+fEIYfnxCAYZ8IgunQbHz3fF5bCALQiCHp0G3vAJsc0H///8DcSEAA0ACQEF/IQkgAEHA19XSAGotAAAiAkUNACACIQkgAEEDdEHA19UyaikDACALUQ0AIABBAWpB////A3EhAAwBCwsMAQsLIAEPCyADQRhsIAVqQQF0IAZqQdjtigZqLQAAIgkgBEEYbCAFakEBdCAGakHY/YAHai0AACIIIAggCUgbIgogBEECdEGA0ZcyaigCACIJQQF1QeCcmy9qLQAAIghBBHYgCEEPcSAJQQFxGyIITgRAIAohCAtBByAIIAhBB0gbIAJKBEBBfw8LIAesIAasIAWsIASsIAOsQoC7An58Qhh+fEIBhnxCB358IgunQbHz3fF5bCALQiCHp0G3vAJsc0H///8DcSEJA0ACQCAJQcDX1fYAaiwAAEUNACAJQQN0QcDX1dYAaikDACALUQ0AIAlBAWpB////A3EhCQwBCwsgCUHA19X2AGosAAAgAkoEQEF/DwsgAUEKbCEIIAEgAyAEIAUgBiAHEAQhB0EAIQMDQCADIAdIBEAgAkEBayIEIAMgCGoiBkGg3PGSAWotAABOBEAgAUHg2/GSAWogBkHg3vGSAWotAAAiBToAACAAIAFBAWogBCAGQQJ0IgRBoOHxkgFqKAIAIARBoOvxkgFqKAIAIAZBoPXxkgFqLQAAIAZB4PfxkgFqLQAAIAVBA24QBSIEQQBOBEAgBA8LIAAoAjwEQEF/DwsLIANBAWohAwwBCwsgACgCPEUEQCAJQQN0QcDX1dYAaiALNwMAIAJBAWoiASAJQcDX1fYAaiIALAAASgRAIAAgAToAAAsLQX8LigUCCX8BfiACKAIAIgMEfiACIANqMQAXQgOABUIGCyACNAIUIAI0AhAgAjQCDCACNAIIQoC7An58Qhh+fEIBhnxCB358IgynQbHz3fF5bCAMQiCHp0G3vAJsc0H///8BcSEDIAFBAWohBgJAA0AgBUGAwABIBEBBACEEIANBAnRB4NvVigFqKAIAIgdFDQJBASEEIAYgB0YEfyADQQN0QeDb1foAaikDACAMUQVBAAsNAiADQQFqQf///wFxIQMgBUEBaiEFDAELC0EAIQQLIAQEQEEBDwsCfyAAIQMgAigCCCEEIAIoAgwhBSACKAIQIQggAigCFCEJIAIoAgQhACACKAIAIgYEfyACIAZqLQAXQQNuBUEGCyEKIAMoAjBBAWsgBmshCwNAIAAgC0wEQCADQQAgACAEIAUgCCAJIAoQBSIHQQBOBEAgAyAGIAdqNgIoQQAhAANAIAAgBkgEQCADQaABaiAAaiACQRhqIABqLQAAOgAAIABBAWohAAwBCwtBACEAA0AgACAHSARAIANBoAFqIAAgBmpqIABB4NvxkgFqLQAAOgAAIABBAWohAAwBCwsgAyAGIAdqNgJUIANBATYCWEEBDAMLQQAgAygCPA0CGiAAQQFqIQAMAQsLQQELRQRAQQAPCyAMp0Gx893xeWwgDEIgh6dBt7wCbHNB////AXEhACABQQFqIQFBACECA0AgAkGAwABIBEACQCAAQQJ0QeDb1YoBaiIDKAIAIgRFBEAgAyABNgIAIABBA3RB4NvV+gBqIAw3AwAMAQsgASAERgR/IABBA3RB4NvV+gBqKQMAIAxRBUEACw0AIABBAWpB////AXEhACACQQFqIQIMAgsLC0EBC+0BAQV/IAAoAkwiAkUEQEEBDwsgACACEAMgACgCMCEEA0AgAiADSgRAIAQgAEGAjAFqIANBOGxqIgUoAgAgBSgCBGpKBEAgACABIAUQBkUEQCACIANrIQVBACEBA0AgASAFSARAIABBgIwBaiICIAFBOGxqIQQgAiABIANqQThsaiEGQQAhAgNAIAJBOEkEQCACIARqIAIgBmopAwA3AwAgAkEIaiECDAELCyABQQFqIQEMAQsLIAAgBTYCTEEADwsgACgCKCAAKAIsTARAIABBATYCSEEBDwsLIANBAWohAwwBCwsgAEEANgJMQQELkQ8CC38BfiAAQRN0QeD78ZIBaiIMIAwoAjQgAWo2AjggDEEANgI8IAIEf0EABSAMKAIoIAwoAixMCwRAIAxBATYCSA8LIAwgAgR/QRkFIAwoAigLNgIwA0AgDCgCSEUEQAJAIAwoAkRBAEgEQCAMQUBrKAIAIAwoAiBBDmoiAyAMKAIwQQFrIgEgASADShtKBEAgDEEBNgJIDAILIAwgDCgCADYC4AEgDCAMKAIENgLQAiAMIAwoAgg2AsADIAwgDCgCDDYCsAQgDCAMKAIQOgDwByAMIAwoAhQ2AqAFIAwgDCgCGDYCkAYgDCAMKAIcNgKAByAMQYwIakEGOgAAIAxBqAhqIgMgDEFAayIBKAIAOgAAIAxBADYCRCABIAEoAgBBAWo2AgAgAy0AAARAIAxBABACIAwoAjwEQCAMQX82AkQgASABKAIAQQFrNgIADwsLDAMLIAwoAkQiCiAMQagIamotAABFBEBBACEJIAxB4AFqIApBAnRqKAIABH9BAQUgDEHAA2ogCkECdGooAgALBH9BAQUgDEHQAmogCkECdGooAgALBH9BAQUgCgR/IAogDGotAH9ByNvV+gBqLQAABUEACwsEf0EABSAMIAwoAjRBFGo2AjQgDCgCTCIBQYDAAE4EQCAMIAAQBxogDCgCSARADwsgDCgCTCEBCyABQYDAAEgEfyAMQYCMAWogAUE4bGoiCSAKNgIAIAkgCkECdCIFIAxBsARqaigCADYCCEEAIQhBACENQQAhByAMQcABaiEEIAxB0AFqIQEDQCANQQxIBEAgBCANaiAMQeAAaiANai0AADoAACANQQFqIQ0MAQsLA0AgCCAKSARAIAxBgAFqIAhqLQAAIQNBACENA0AgDUEMSARAIAEgDWogBCADQQxsIA1qQcDX1foAai0AAGotAAA6AAAgDUEBaiENDAELCyAEIQMgASEEIAMhASAIQQFqIQgMAQsLQQAhDUH/ASEIA0AgB0EISARAQQAhASAIQQEgBCAHai0AACIGdEEBa3EhCwNAIAsEQCALIAtBAWtxIQsgAUEBaiEBDAELC0EHIAdrIgNBnAgoAgBBAnZPBEBB4AhBoAlBzgBBKRAAAAsgDSABIANBAnRBoAhqKAIAbGohDSAIQX4gBndxIQggB0EBaiEHDAELCyAJIA02AgwgCSAMQYAHaiAFaigCAEEYbzYCECAJIAogDEHwB2pqLQAANgIUQQAhAQNAIAEgCkgEQCAJQRhqIAFqIAxBgAFqIAFqLQAAOgAAIAFBAWohAQwBCwsgCQJ/IAkoAhQiB6wgCSgCECIGrCAJKAIMIgWsIAkoAggiBKxCgLsCfnxCGH58QgGGfCIOp0Gx893xeWwgDkIgh6dBt7wCbHNB////A3EhCwNAAkBBfyEBIAtBwNfV0gBqLQAAIgNFDQAgAyEBIAtBA3RBwNfVMmopAwAgDlENACALQQFqQf///wNxIQsMAQsLQQAgAUEBRg0AGiABQQR1IAFBAEoNABogBEEYbCAGakEBdCAHakHY7YoGai0AACIDIAVBGGwgBmpBAXQgB2pB2P2AB2otAAAiASABIANIGyIEIAVBAnRBgNGXMmooAgAiA0EBdUHgnJsvai0AACIBQQR2IAFBD3EgA0EBcRsiAU4EQCAEIQELQQcgASABQQdIGws2AgRBAQVBAAsLIQEgDCAKQQFrNgJEIAEEfyAMKAIwIAkoAgAgCSgCBGpKBUEACwRAIAIEf0EBBSAJKAIEQQpMCwRAIAwgACAJEAZFBEAgDCAMKAJMQQFqNgJMDwsgAgR/IAwoAlgFQQALBEAPCyACBH9BAAUgDCgCKCAMKAIsTAsEQCAMQQE2AkgPCwUgDCAMKAJMQQFqNgJMCwsgDCgCNCAMKAI4SgRADwsMAwsgCiAMQcQIamoiBi0AACIDIAogDEHgCGpqLQAASARAIAYgA0EBajoAACAMKAIwIApBAWoiBCAKQRJsIgEgDEGQ/wBqIAEgA2pqLQAAaiIFIAxBgIcBamotAABqTA0DIAxBgAFqIApqIAUgDEGg9wBqai0AADoAACAEQQJ0IgMgDEHgAWpqIAVBAnQiASAMQYAJamooAgA2AgAgDEHQAmogA2ogDEHgGGogAWooAgA2AgAgDEHAA2ogA2ogDEHAKGogAWooAgA2AgAgDEGwBGogA2ogDEGgOGogAWooAgA2AgAgBCAMQfAHamogBSAMQZj7AGpqLQAAOgAAIAxBoAVqIANqIAxBgMgAaiABaigCADYCACAMQZAGaiADaiAMQeDXAGogAWooAgA2AgAgDEGAB2ogA2ogDEHA5wBqIAFqKAIANgIAIAQgDEGMCGpqIAUgDEGg9wBqai0AAEEDbjoAACAMQagIaiIDIARqIgEgAyAKai0AAEEBazoAACAMIAQ2AkQgAS0AAARAIAwgBBACIAwoAjwEQCAMIAo2AkQgBiAGLQAAQQFrOgAADwsLDAMLIAwgCkEBazYCRCACRSAMKAI0IgEgDCgCUE5xBEAgDCABQcA+ajYCUCAMIAAQB0UEQA8LCyAMKAI0IAwoAjhKBEAPCwwCCwsLCwumAQYAQYwICwE8AEGYCAsmBAAAACAAAAABAAAAAQAAAAIAAAAGAAAAGAAAAHgAAADQAgAAsBMAQcwICwE8AEHYCAsrAgAAACQAAABJAG4AZABlAHgAIABvAHUAdAAgAG8AZgAgAHIAYQBuAGcAZQBBjAkLATwAQZgJCy0CAAAAJgAAAH4AbABpAGIALwBzAHQAYQB0AGkAYwBhAHIAcgBhAHkALgB0AHM=';
+let wasmCore = null;
+let wasmStateCount = 0;
+function initWasm() {
+  try {
+    const bytes = Buffer.from(WASM_B64, 'base64');
+    const mod = new WebAssembly.Module(bytes);
+    const inst = new WebAssembly.Instance(mod, { env: { abort: () => { throw new Error('wasm abort'); } } });
+    const mem = inst.exports.memory;
+    if (!mem || !inst.exports.runView || !inst.exports.initState) return;
+    const buf = mem.buffer;
+    const u8 = new Uint8Array(buf);
+    const copy = (arr, name) => {
+      const L = WASM_LAYOUT[name];
+      if (arr.length !== L.len) throw new Error('layout mismatch: ' + name);
+      u8.set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength), L.off);
+    };
+    copy(twistMove, 'twistMove'); copy(flipMove, 'flipMove'); copy(sliceMove, 'sliceMove');
+    copy(cornerMove18, 'cornerMove18'); copy(cornerMove2, 'cornerMove2'); copy(edgeMove2, 'edgeMove2');
+    copy(slicePermMove, 'slicePermMove');
+    copy(pruneTS, 'pruneTS'); copy(pruneFS, 'pruneFS'); copy(pruneCS, 'pruneCS'); copy(pruneES, 'pruneES');
+    copy(t7PairStart, 't7PairStart'); copy(t7Packed, 't7Packed');
+    copy(ctD, 'ctD'); copy(canonBlk, 'canonBlk'); copy(canonSi, 'canonSi'); copy(canonSigMask, 'canonSigMask');
+    copy(twistSym, 'twistSym');
+    copy(cssD, 'cssD'); copy(cssBlk, 'cssBlk'); copy(ssSym, 'ssSym');
+    copy(edge7Dist, 'edge7Dist'); copy(e7PosTrans, 'e7PosTrans'); copy(orderTrans7, 'orderTrans7');
+    copy(e7PermId7, 'e7PermId7'); copy(edge7OfEdge, 'edge7OfEdge'); copy(sliceSortedMove, 'sliceSortedMove');
+    // MITM table: rehash from the JS 2^24 table into the WASM 2^23 table (i64 keys).
+    const mk = new BigInt64Array(buf, WASM_LAYOUT.mitmKeys.off, 8388608);
+    const mv = new Uint8Array(buf, WASM_LAYOUT.mitmVals.off, 8388608);
+    for (let h = 0; h < mitmVals.length; h++) {
+      const v = mitmVals[h];
+      if (v === 0) continue;
+      const key = mitmKeys[h];
+      let s = (Math.imul(key % 4294967296, 2654435761) ^ Math.imul(Math.floor(key / 4294967296), 40503)) & 8388607;
+      while (mv[s] !== 0) s = (s + 1) & 8388607;
+      mv[s] = v;
+      mk[s] = BigInt(key);
+    }
+    const mep = new Uint8Array(buf, WASM_LAYOUT.moveEp.off, 216);
+    for (let m = 0; m < 18; m++) for (let i = 0; i < 12; i++) mep[m * 12 + i] = MOVE_CUBIE[m].ep[i];
+    const fillNext = (lists, cntName, listName) => {
+      const cnt = new Uint8Array(buf, WASM_LAYOUT[cntName].off, 8);
+      const lst = new Uint8Array(buf, WASM_LAYOUT[listName].off, 126);
+      lists.forEach((l, f) => { cnt[f] = l.length; l.forEach((m, k) => { lst[f * 18 + k] = m; }); });
+    };
+    fillNext(NEXT1, 'next1Cnt', 'next1');
+    fillNext(NEXT2K, 'next2kCnt', 'next2k');
+    u8.set(MOVES2, WASM_LAYOUT.moves2.off);
+    u8.set(PARITY_FLIP2, WASM_LAYOUT.parityFlip2.off);
+    u8.set(IN_MOVES2, WASM_LAYOUT.inMoves2.off);
+    wasmCore = { exports: inst.exports, mem };
+    // Free the JS table copies; the search now runs entirely in WASM memory.
+    twistMove = flipMove = sliceMove = cornerMove18 = cornerMove2 = edgeMove2 = slicePermMove = null;
+    pruneTS = pruneFS = pruneCS = pruneES = null;
+    t7PairStart = t7Packed = null;
+    ctD = canonBlk = canonSi = canonSigMask = twistSym = null;
+    cssD = cssBlk = ssSym = null;
+    edge7Dist = e7PosTrans = orderTrans7 = e7PermId7 = edge7OfEdge = sliceSortedMove = null;
+  } catch (e) {
+    wasmCore = null;
+  }
+}
+function syncSt(st) {
+  const sb = WASM_LAYOUT.states.off + st.idx * WASM_LAYOUT.states.stride;
+  const i32 = new Int32Array(wasmCore.mem.buffer);
+  const b = sb / 4;
+  st.lb = i32[b + 9];
+  st.best = i32[b + 10];
+  st.targetF = i32[b + 11];
+  st.spent = i32[b + 13];
+  st.d1 = i32[b + 16];
+  st.done = i32[b + 18] !== 0;
+  if (i32[b + 22] !== 0) {
+    const u8 = new Uint8Array(wasmCore.mem.buffer);
+    st.bestMoves = Array.from(u8.subarray(sb + 160, sb + 160 + i32[b + 21]));
+  }
+}
+function makeViewStateAny(cubie) {
+  if (!wasmCore) return makeViewStateJS(cubie);
+  const idx = wasmStateCount++;
+  const twist0 = getTwist(cubie), flip0 = getFlip(cubie), slice0 = getSlice(cubie);
+  const corner0 = getCornerPerm(cubie), parity0 = cornerParity(cubie);
+  const e70 = getEdge7(cubie);
+  const sb = WASM_LAYOUT.states.off + idx * WASM_LAYOUT.states.stride;
+  const u8 = new Uint8Array(wasmCore.mem.buffer);
+  for (let i = 0; i < 12; i++) u8[sb + 96 + i] = cubie.ep[i];
+  wasmCore.exports.initState(idx, twist0, flip0, slice0, corner0, parity0, (e70 / 5040) | 0, e70 % 5040, getSliceSorted(cubie));
+  const st = { idx, best: 25, bestMoves: null, spent: 0, done: false, d1: 0, lb: 0, targetF: 0, visits: 0 };
+  syncSt(st);
+  return st;
+}
+function runViewAny(st, sliceCap, firstOnly) {
+  if (!wasmCore) return runViewJS(st, sliceCap, firstOnly);
+  const sb = WASM_LAYOUT.states.off + st.idx * WASM_LAYOUT.states.stride;
+  const i32 = new Int32Array(wasmCore.mem.buffer);
+  i32[sb / 4 + 10] = st.best;
+  wasmCore.exports.runView(st.idx, sliceCap, firstOnly ? 1 : 0);
+  syncSt(st);
+}
+
 const QUICK_CAP = 300000;
-const TOTAL_BUDGET = 80000000;
+const TOTAL_BUDGET = 140000000;
 
 function solveSet(cubes) {
   const states = cubes.map((cubie) => {
     const views = [];
     for (const rot of ROTATIONS) {
       const rc = rotateCubie(cubie, rot);
-      views.push({ st: makeViewState(rc), rot, inv: false });
-      views.push({ st: makeViewState(inverseCubie(rc)), rot, inv: true });
+      views.push({ st: makeViewStateAny(rc), rot, inv: false });
+      views.push({ st: makeViewStateAny(inverseCubie(rc)), rot, inv: true });
     }
     const lb = Math.min(...views.map((v) => v.st.lb));
     return { cubie, views, best: 25, moves: null, spent: 0, lb };
@@ -1431,7 +1745,7 @@ function solveSet(cubes) {
   const runPair = (cst, view, slice, firstOnly) => {
     if (cst.best < view.st.best) view.st.best = cst.best;
     const before = view.st.spent;
-    runView(view.st, slice, firstOnly);
+    runViewAny(view.st, slice, firstOnly);
     const used = view.st.spent - before;
     pool -= used;
     cst.spent += used;
@@ -1450,12 +1764,16 @@ function solveSet(cubes) {
       if (!view.st.done) runPair(cst, view, Math.min(800000, pool), false);
     }
   }
-  // Stage C: fund the two most promising views per cube with deep, growing slices. A view
-  // ranks by the best solution it found, then by batch depth reached (a view whose batches
-  // advance quickly has a small tree), then by lower bound. Serving always picks the
-  // largest remaining gap, which sticks to one pair until it improves or is proven, so
-  // slices accumulate into the deep batches where better solutions hide. Per-pair funding
-  // is capped until every focused pair has had its share.
+  // Stage C: fund the two most promising views per cube. A view ranks by the best
+  // solution it found, then by batch depth reached (a view whose batches advance quickly
+  // has a small tree), then by lower bound. Serving picks the largest *dynamic* gap:
+  // the incumbent minus max(lower bound, batch frontier). Every solution a view can
+  // still find comes from its current or a later batch, so as batches complete without
+  // improving, the dynamic gap shrinks and funding rotates to views whose unexplored
+  // batches still hold promise -- a static lb-gap leader would otherwise monopolise
+  // the pool. Slices grow geometrically and per-view visit tiers widen (2, 4, 8, then
+  // uncapped) so every focus view is funded before any view is funded deeply. Stage D
+  // repeats the same serving over the remaining views once focus views are exhausted.
   for (const cst of states) {
     const ranked = cst.views.slice().sort((a, b) => {
       const ka = a.st.bestMoves ? a.st.best : 25;
@@ -1463,39 +1781,49 @@ function solveSet(cubes) {
       return ka - kb || b.st.d1 - a.st.d1 || a.st.lb - b.st.lb;
     });
     cst.focus = ranked.slice(0, 2);
+    cst.rest = ranked.slice(2);
   }
-  while (pool > 0) {
-    let anyUnder3 = false;
-    states.forEach((cst) => {
-      cst.focus.forEach((view) => {
-        if (!view.st.done && cst.best > Math.max(view.st.lb, view.st.targetF) && view.st.visits < 3) anyUnder3 = true;
+  const serve = (viewSetOf) => {
+    while (pool > 0) {
+      let tier = Infinity;
+      states.forEach((cst) => {
+        if (cst.best <= cst.lb) return;
+        viewSetOf(cst).forEach((view) => {
+          if (view.st.done) return;
+          const vlb = Math.max(view.st.lb, view.st.d1 - 1);
+          if (cst.best <= vlb) return;
+          const t = view.st.visits < 2 ? 2 : view.st.visits < 4 ? 4 : view.st.visits < 8 ? 8 : Infinity;
+          if (t < tier) tier = t;
+        });
       });
-    });
-    const capTier = anyUnder3 ? 3 : 6;
-    let pick = null;
-    let pickGap = -1;
-    states.forEach((cst, ci) => {
-      if (cst.best <= cst.lb) return;
-      cst.focus.forEach((view) => {
-        const vlb = Math.max(view.st.lb, view.st.targetF);
-        if (view.st.done || cst.best <= vlb || view.st.visits >= capTier) return;
-        const gap = cst.best - vlb;
-        const vi = cst.views.indexOf(view);
-        if (gap > pickGap || (gap === pickGap && pick && (ci < pick.ci || (ci === pick.ci && vi < pick.vi)))) {
-          pickGap = gap;
-          pick = { cst, view, ci, vi };
-        }
+      let pick = null;
+      let pickGap = -1;
+      states.forEach((cst, ci) => {
+        if (cst.best <= cst.lb) return;
+        viewSetOf(cst).forEach((view) => {
+          if (view.st.done || view.st.visits >= tier) return;
+          const vlb = Math.max(view.st.lb, view.st.d1 - 1);
+          if (cst.best <= vlb) return;
+          const gap = cst.best - vlb;
+          const vi = cst.views.indexOf(view);
+          if (gap > pickGap || (gap === pickGap && pick && (ci < pick.ci || (ci === pick.ci && vi < pick.vi)))) {
+            pickGap = gap;
+            pick = { cst, view, ci, vi };
+          }
+        });
       });
-    });
-    if (!pick) break;
-    const slice = Math.min(pool, Math.round(2000000 * Math.pow(2.0, pick.view.st.visits)));
-    pick.view.st.visits++;
-    runPair(pick.cst, pick.view, slice, false);
-  }
+      if (!pick) break;
+      const slice = Math.min(pool, Math.round(1500000 * Math.pow(1.7, pick.view.st.visits)));
+      pick.view.st.visits++;
+      runPair(pick.cst, pick.view, slice, false);
+    }
+  };
+  serve((cst) => cst.focus);
+  serve((cst) => cst.rest);
   // Fallback: a cube still without a solution gets one long first-solution run.
   for (const cst of states) {
     if (!cst.moves) {
-      runView(cst.views[0].st, 3000000, true);
+      runViewAny(cst.views[0].st, 3000000, true);
       if (cst.views[0].st.bestMoves) accept(cst, cst.views[0]);
     }
   }
@@ -1506,6 +1834,7 @@ function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   initTables();
+  initWasm();
   const ids = readdirSync(I).sort();
   const cubes = ids.map((id) => {
     const c = cubieFromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
