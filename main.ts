@@ -406,7 +406,7 @@ function bfsPairParity(sizeA, sizeB, moveA, moveB) {
   return dist;
 }
 
-let twistMove, flipMove, sliceMove, tsMove, cornerMove2, edgeMove2, slicePermMove, cornerMove18, edge6Move;
+let twistMove, flipMove, sliceMove, cornerMove2, edgeMove2, slicePermMove, cornerMove18, edge6Move;
 let pruneTS, pruneFS, pruneTF, pruneCS, pruneES, cornerDist, edge6Dist, edge6OfEdge;
 // Corner-permutation parity flips under quarter turns, stays under half turns. Phase-2 pruning
 // tables carry parity because a parity mismatch makes an exact phase-2 bound unreachable.
@@ -421,14 +421,6 @@ function initTables() {
   twistMove = buildMoveTable(N_TWIST, setTwist, getTwist, all18);
   flipMove = buildMoveTable(N_FLIP, setFlip, getFlip, all18);
   sliceMove = buildMoveTable(N_SLICE, setSlice, getSlice, all18);
-  // Joint twist*slice transitions composed from the two tables (one lookup per child in collect).
-  tsMove = new Uint32Array(N_TWIST * N_SLICE * 18);
-  for (let t = 0; t < N_TWIST; t++) {
-    for (let s = 0; s < N_SLICE; s++) {
-      const base = (t * N_SLICE + s) * 18;
-      for (let m = 0; m < 18; m++) tsMove[base + m] = twistMove[t * 18 + m] * N_SLICE + sliceMove[s * 18 + m];
-    }
-  }
   cornerMove2 = buildCornerMove(MOVES2);
   cornerMove18 = buildCornerMove(all18);
   edgeMove2 = buildUdEdgeMove();
@@ -655,7 +647,6 @@ function searchView(cubie, nodeCap, bestInit, firstOnly) {
   // incumbent bound prunes the remainder of the batch as best falls.
   const d1min = dist1(twist0, flip0, slice0);
   const corner0 = getCornerPerm(cubie), parity0 = cornerParity(cubie), e60 = getEdge6(cubie);
-  const ts0 = twist0 * N_SLICE + slice0;
   const seenStates = new Set();
   const pending = [];
   function consider(cand) {
@@ -674,41 +665,48 @@ function searchView(cubie, nodeCap, bestInit, firstOnly) {
     }
     pending.length = 0;
   }
-  let nextDrain = 250000;
-  function collect1(depth, remaining, ts, flip, corner, parity, e6, lastFace) {
-    if (++spent > nodeCap) { aborted = true; return; }
-    if (spent >= nextDrain && !firstOnly) { nextDrain = spent + 250000; drainPending(); if (aborted || finished) return; }
-    const slice = ts % N_SLICE;
-    const h1 = Math.max(pruneTS[ts], pruneFS[flip * N_SLICE + slice], pruneTF[((ts / N_SLICE) | 0) * N_FLIP + flip]);
+  let nextDrain = 100000;
+  function collect1(depth, remaining, twist, slice, flip, corner, parity, e6, lastFace) {
+    if (spent >= nextDrain && !firstOnly) { nextDrain = spent + 100000; drainPending(); if (aborted || finished) return; }
     if (remaining === 0) {
-      if (h1 === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) {
+      if (twist === 0 && flip === 0 && slice === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) {
         spent += 20;
         const moves1 = Array.from(path.subarray(0, depth));
         const rc = replayCoords(moves1);
         const cand = { d1: depth, moves1, corner: rc.corner, edge: rc.edge, sp: rc.sp, parity: rc.parity, d2min: dist2x(rc.corner, rc.edge, rc.sp, rc.parity) };
-        if (firstOnly || cand.d2min <= 9) consider(cand);
+        if (firstOnly || cand.d2min <= 10) consider(cand);
         else pending.push(cand);
       }
       return;
     }
-    if (h1 > remaining) return;
-    if (depth + Math.max(h1, cornerDist[corner * 2 + parity], edge6Dist[e6]) >= best) return;
     const allowed = NEXT1[lastFace];
+    spent += allowed.length;
+    if (spent > nodeCap) { aborted = true; return; }
+    const nd = depth + 1, nr = remaining - 1;
     for (let k = 0; k < allowed.length; k++) {
       const m = allowed[k];
+      const nt = twistMove[twist * 18 + m];
+      const ns = sliceMove[slice * 18 + m];
+      const nf = flipMove[flip * 18 + m];
+      const h1 = Math.max(pruneTS[nt * N_SLICE + ns], pruneFS[nf * N_SLICE + ns], pruneTF[nt * N_FLIP + nf]);
+      if (h1 > nr) continue;
+      const nc = cornerMove18[corner * 18 + m];
+      const np = parity ^ (m % 3 === 1 ? 0 : 1);
+      const ne6 = edge6Move[e6 * 18 + m];
+      if (nd + Math.max(h1, cornerDist[nc * 2 + np], edge6Dist[ne6]) >= best) continue;
       path[depth] = m;
-      collect1(depth + 1, remaining - 1, tsMove[ts * 18 + m], flipMove[flip * 18 + m], cornerMove18[corner * 18 + m], parity ^ (m % 3 === 1 ? 0 : 1), edge6Move[e6 * 18 + m], (m / 3) | 0);
+      collect1(nd, nr, nt, ns, nf, nc, np, ne6, (m / 3) | 0);
       if (aborted || finished) return;
     }
   }
   let d1 = d1min;
-  for (; d1 <= Math.min(d1min + 6, best - 9) && !aborted && !finished; d1++) {
-    collect1(0, d1, ts0, flip0, corner0, parity0, e60, 6);
+  for (; d1 <= Math.min(d1min + 8, best - 7) && !aborted && !finished; d1++) {
+    collect1(0, d1, twist0, slice0, flip0, corner0, parity0, e60, 6);
     if (!aborted && !finished) drainPending();
   }
   // Table-hunt batches: only meet-in-the-middle candidates can still win here.
-  for (; d1 <= Math.min(d1min + 9, best - 7) && !aborted && !finished; d1++) {
-    collect1(0, d1, ts0, flip0, corner0, parity0, e60, 6);
+  for (; d1 <= Math.min(d1min + 12, best - 4) && !aborted && !finished; d1++) {
+    collect1(0, d1, twist0, slice0, flip0, corner0, parity0, e60, 6);
     if (!aborted && !finished) drainPending();
   }
   const completed = !aborted && !finished;
@@ -733,9 +731,11 @@ function invertMoves(moves) {
 }
 
 // ------------------------------------------------------------------ symmetry views
-// Rotations about the UD axis preserve the two-phase structure but change the decomposition.
-// A view is the cube with its facelets permuted by k quarter turns about that axis, optionally
-// inverted; solutions map back by the inverse face mapping (and move inversion for inverse views).
+// A view conjugates the cube by a whole-cube rotation (and optionally inverts it). Rotations
+// about the three axes give three genuinely different G1 subgroups (UD, FB and RL slice), each
+// with its own two-phase optimum; with inverses that makes six views. A rotation is a sticker
+// permutation plus a colour rename (so centres stay standard); solutions map back by the
+// inverse face mapping (and move inversion for inverse views).
 
 function faceletGeom(face, r, c) {
   // Returns [x,y,z, nx,ny,nz] for facelet (face 0..5 = U R F D L B, row r, col c in 1..3).
@@ -748,57 +748,60 @@ function faceletGeom(face, r, c) {
     default: return [2 - c, 2 - r, -1, 0, 0, -1]; // B: R at the left
   }
 }
-const ROT_PERM = (() => {
-  // (x,y,z) -> (-z,y,x): the U-turn direction. perm[target] = source.
+const FACE_NORMAL = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+function buildRotation(M) {
+  const apply = (v) => [
+    M[0][0] * v[0] + M[0][1] * v[1] + M[0][2] * v[2],
+    M[1][0] * v[0] + M[1][1] * v[1] + M[1][2] * v[2],
+    M[2][0] * v[0] + M[2][1] * v[1] + M[2][2] * v[2],
+  ];
   const keyOf = (g) => g.join(',');
   const index = new Map();
   for (let face = 0; face < 6; face++) for (let r = 1; r <= 3; r++) for (let c = 1; c <= 3; c++) {
     index.set(keyOf(faceletGeom(face, r, c)), face * 9 + (r - 1) * 3 + (c - 1));
   }
-  const perm = new Array(54);
+  const perm = new Array(54); // perm[target] = source
   for (let face = 0; face < 6; face++) for (let r = 1; r <= 3; r++) for (let c = 1; c <= 3; c++) {
-    const [x, y, z, nx, ny, nz] = faceletGeom(face, r, c);
-    const src = face * 9 + (r - 1) * 3 + (c - 1);
-    perm[index.get(keyOf([-z, y, x, -nz, ny, nx]))] = src;
+    const g = faceletGeom(face, r, c);
+    perm[index.get(keyOf(apply(g.slice(0, 3)).concat(apply(g.slice(3, 6)))))] = face * 9 + (r - 1) * 3 + (c - 1);
   }
-  return perm;
-})();
-// Face of a rotated-cube move -> face of the original-cube move (inverse rotation).
-const ROT_FACE_BACK = [0, 5, 1, 3, 2, 4]; // U->U, R->B, F->R, D->D, L->F, B->L
-function rotateCubie(cubie, k) {
-  // Permute sticker positions by the rotation, then rename colours by the same face mapping so
-  // centres return to their standard faces (conjugation in the fixed-centre model).
-  const RENAME = [0, 2, 4, 3, 5, 1]; // U->U, R->F, F->L, D->D, L->B, B->R
-  let s = cubieToFacelets(cubie);
-  for (let t = 0; t < k; t++) {
-    const out = new Array(54);
-    for (let i = 0; i < 54; i++) out[i] = FACES[RENAME[FACES.indexOf(s[ROT_PERM[i]])]];
-    s = out.join('');
-  }
-  return cubieFromFacelets(s);
+  const faceOfNormal = new Map(FACE_NORMAL.map((n, i) => [n.join(','), i]));
+  const rename = FACE_NORMAL.map((n) => faceOfNormal.get(apply(n).join(',')));
+  const faceBack = new Array(6);
+  rename.forEach((f, g) => { faceBack[f] = g; });
+  return { perm, rename, faceBack };
 }
-function unrotateMoves(moves, k) {
-  // Apply the inverse face mapping k times.
-  let out = moves;
-  for (let t = 0; t < k; t++) out = out.map((m) => ROT_FACE_BACK[(m / 3) | 0] * 3 + (m % 3));
-  return out;
+const ROTATIONS = [
+  buildRotation([[1, 0, 0], [0, 1, 0], [0, 0, 1]]), // UD axis
+  buildRotation([[1, 0, 0], [0, 0, -1], [0, 1, 0]]), // (x,y,z)->(x,-z,y): UD axis becomes FB axis
+  buildRotation([[0, -1, 0], [1, 0, 0], [0, 0, 1]]), // (x,y,z)->(-y,x,z): UD axis becomes RL axis
+];
+function rotateCubie(cubie, rot) {
+  const s = cubieToFacelets(cubie);
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[i] = FACES[rot.rename[FACES.indexOf(s[rot.perm[i]])]];
+  return cubieFromFacelets(out.join(''));
+}
+function unrotateMoves(moves, rot) {
+  return moves.map((m) => rot.faceBack[(m / 3) | 0] * 3 + (m % 3));
 }
 
 // ------------------------------------------------------------------ driver
 
 const QUICK_CAP = 3000000;
-const TOTAL_BUDGET = 34000000;
-const VIEW_SHARES = [45, 45, 5, 5]; // forward, inverse, rot1, rot1-inverse
+const TOTAL_BUDGET = 60000000;
+const LADDER = [200000, 600000, 1800000, 5000000, 14000000, 40000000];
 
 function solveSet(cubes) {
   const states = cubes.map((cubie) => {
     const views = [];
-    for (let k = 0; k < 2; k++) {
-      const rot = rotateCubie(cubie, k);
-      views.push({ cubie: rot, rot: k, inv: false, done: false });
-      views.push({ cubie: inverseCubie(rot), rot: k, inv: true, done: false });
+    for (const rot of ROTATIONS) {
+      const rc = rotateCubie(cubie, rot);
+      views.push({ cubie: rc, rot, inv: false, done: false });
+      views.push({ cubie: inverseCubie(rc), rot, inv: true, done: false });
     }
-    return { cubie, views, best: 25, moves: null, spent: 0 };
+    const lb = Math.max(cornerDist[getCornerPerm(cubie) * 2 + cornerParity(cubie)], edge6Dist[getEdge6(cubie)]);
+    return { cubie, views, best: 25, moves: null, spent: 0, lb };
   });
   const accept = (st, view, moves) => {
     let mapped = view.inv ? invertMoves(moves) : moves;
@@ -815,29 +818,36 @@ function solveSet(cubes) {
     if (!r.moves) { r = searchView(st.views[0].cubie, QUICK_CAP, 25, true); st.spent += r.spent; pool -= r.spent; }
     if (r.moves) accept(st, st.views[0], r.moves);
   }
-  // Optimisation: a shared node pool. Each cube may spend pool/cubesLeft; nodes a cube
-  // does not use stay in the pool for the cubes after it. Inside a cube, unused view
-  // caps roll forward to later views.
-  states.forEach((st, ci) => {
-    const cubeCap = Math.max(0, Math.floor(pool / (states.length - ci)));
-    let cubeSpent = 0;
-    let sharesLeft = VIEW_SHARES.reduce((a, b) => a + b, 0);
-    st.views.forEach((view, vi) => {
-      const remaining = cubeCap - cubeSpent;
-      if (remaining <= 0) return;
-      const cap = Math.floor((remaining * VIEW_SHARES[vi]) / sharesLeft);
-      sharesLeft -= VIEW_SHARES[vi];
-      const r = searchView(view.cubie, cap, st.best, false);
-      cubeSpent += r.spent; st.spent += r.spent; pool -= r.spent;
+  // Optimisation ladder: rounds of growing per-view caps over a shared node pool. Each round
+  // serves (cube, view) pairs in descending gap order (best - lower bound), so nodes flow to
+  // where improvement is still possible; completed views and proven-optimal cubes drop out.
+  // Re-running a view with a larger cap redoes shallow work, but the tighter incumbent prunes
+  // harder, and geometric caps bound the waste.
+  for (const cap of LADDER) {
+    if (pool <= 0) break;
+    const pairs = [];
+    states.forEach((st, ci) => {
+      if (st.best <= st.lb) return;
+      st.views.forEach((view, vi) => { if (!view.done) pairs.push({ st, view, gap: st.best - st.lb, ci, vi }); });
+    });
+    if (pairs.length === 0) break;
+    pairs.sort((a, b) => b.gap - a.gap || a.ci - b.ci || a.vi - b.vi);
+    for (const { st, view } of pairs) {
+      if (pool <= 0) break;
+      if (st.best <= st.lb || view.done) continue;
+      const r = searchView(view.cubie, Math.min(cap, pool), st.best, false);
+      pool -= r.spent; st.spent += r.spent;
       if (r.moves) accept(st, view, r.moves);
       view.done = r.completed;
-    });
+    }
+  }
+  for (const st of states) {
     if (!st.moves) {
       const r = searchView(st.views[0].cubie, 20000000, 25, true);
       st.spent += r.spent; pool -= r.spent;
       if (r.moves) accept(st, st.views[0], r.moves);
     }
-  });
+  }
   return states.map((st) => (st.moves ? simplify(st.moves) : []));
 }
 
